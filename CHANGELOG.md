@@ -18,7 +18,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - Multilingual intake and multi-field normalization supporting English, MSA, Gulf Arabic dialects, and mixed instructions with explicit ambiguity clarification rejection (`ok`, `noted`, `maybe`, etc.) and strict English-only output persistence.
   - Expanded sensitive data redaction (Anthropic, OpenAI, Google, GitHub, AWS, Slack, JWT, Bearer, URI credentials, PEM keys) and multi-layer prompt-injection defense (NFKC/bidi stripping, decoded Base64 payload scanning, comment/role-prefix spoofing, `wrap_untrusted_data` sandboxing).
 - **Platform Installers, Packaging, Demos, & Tests**:
-  - Cross-platform `install.py` (with SHA-256 file-manifest parity `--verify-only` and opt-in `--install-hooks`), `install.sh`, `install.ps1`, `package_release.py`, 3 working demonstrations (`examples/`), comprehensive docs (`docs/`), GitHub Actions CI, and 39 automated `pytest` tests (`tests/`).
+  - Cross-platform `install.py` (with SHA-256 file-manifest parity `--verify-only` and opt-in `--install-hooks`), `install.sh`, `install.ps1`, `package_release.py`, 3 working demonstrations (`examples/`), comprehensive docs (`docs/`), GitHub Actions CI, and 40 automated `pytest` tests (`tests/`).
 - **Copyright & Licensing Governance**:
   - `COPYRIGHT.md`, `COMMERCIAL-LICENSING.md`, `THIRD-PARTY-NOTICES.md`, and official unmodified **PolyForm Noncommercial License 1.0.0** `LICENSE` replacing placeholder MIT from `3f7c3c7`.
 

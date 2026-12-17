@@ -36,5 +36,5 @@ QualityBoard AI v1.0.0 delivers a canonical cross-platform Agent Skills package 
 
 ## Verification Summary & Limitations
 
-- Verified with `validate_skill.py`, 39 automated `pytest` tests (`tests/`), all 3 synthetic demos (`examples/`), and an isolated controlled bug-remediation E2E workflow (`/tmp/qa_e2e_verify`) using 4 isolated `self` subagents (`CEO`, `CQO`, `CTO`, `CRO`).
+- Verified with `validate_skill.py`, 40 automated `pytest` tests (`tests/`), all 3 synthetic demos (`examples/`), and an isolated controlled bug-remediation E2E workflow (`/tmp/qa_e2e_verify`) using 4 isolated `self` subagents (`CEO`, `CQO`, `CTO`, `CRO`).
 - Live Codex CLI, Claude Code CLI, and fresh Antigravity desktop auto-discovery remain `NOT TESTED` on this host (`codex`, `claude`, `agy`, and `crontab` are not installed; mid-session remote `list_skills` does not dynamically reload).

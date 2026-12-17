@@ -159,3 +159,53 @@ def test_openai_yaml_structural_validation_and_install_checksum_parity(tmp_path:
     assert verify_res[0]["verified"] is False
     assert "scripts/pretool_guard.py" in verify_res[0]["mismatched_files"]
 
+
+def test_installer_cli_verify_and_hooks_flags_subprocess(tmp_path: Path) -> None:
+    """Ensure CLI --verify installs normally and does not abbreviate to --verify-only."""
+    target = tmp_path / "cli_ci_ws"
+    target.mkdir()
+    inst = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "installers" / "install.py"),
+            "--platform",
+            "all",
+            "--scope",
+            "project",
+            "--target",
+            str(target),
+            "--mode",
+            "copy",
+            "--install-hooks",
+            "--verify",
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    inst_json = json.loads(inst.stdout)
+    assert inst_json["action"] == "install"
+    assert all(r["verified"] is True for r in inst_json["results"])
+
+    ver = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "installers" / "install.py"),
+            "--platform",
+            "all",
+            "--scope",
+            "project",
+            "--target",
+            str(target),
+            "--verify-only",
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    ver_json = json.loads(ver.stdout)
+    assert ver_json["action"] == "verify"
+    assert all(r["verified"] is True for r in ver_json["results"])
+

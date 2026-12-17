@@ -160,7 +160,7 @@ Every completed PDCA iteration produces and persists:
 | **Google Antigravity** | `.agents/skills/qualityboard-ai/` (project) / `~/.agents/skills/qualityboard-ai/` (user) | `SKILL.md` (`agentskills.io`) + `references/` + opt-in `.agents/hooks.json` | **PASSED** (`32` files SHA-256 matched) | **PASSED** (4 isolated `self` subagents verified in `/tmp/qa_e2e_verify`) | **FAILED** mid-session remote `list_skills` (`skill not found`); fresh desktop restart **NOT TESTED** |
 | **OpenAI Codex** | `.agents/skills/qualityboard-ai/` (project) / `~/.agents/skills/qualityboard-ai/` (user) | `SKILL.md` + `agents/openai.yaml` | **PASSED** (`install.py` parity & `openai.yaml` check) | **NOT TESTED** | **NOT TESTED** (`codex` CLI unavailable in VM) |
 | **Anthropic Claude Code** | `.claude/skills/qualityboard-ai/` (project) / `~/.claude/skills/qualityboard-ai/` (user) | `SKILL.md` + `references/` + opt-in `.claude/settings.json` | **PASSED** (`32` files SHA-256 matched + hook JSON tested) | **NOT TESTED** | **NOT TESTED** (`claude` CLI unavailable in VM) |
-| **Standalone Python CLI** | `skills/qualityboard-ai/scripts/qualityboard_cli.py` | Pure Python `>= 3.10` stdlib | **PASSED** (`39` pytest items) | Simulated fallback (`limitation_disclosed=True`) | **PASSED** (3 demos + controlled calculator E2E run) |
+| **Standalone Python CLI** | `skills/qualityboard-ai/scripts/qualityboard_cli.py` | Pure Python `>= 3.10` stdlib | **PASSED** (`40` pytest items) | Simulated fallback (`limitation_disclosed=True`) | **PASSED** (3 demos + controlled calculator E2E run) |
 
 > See [docs/compatibility.md](docs/compatibility.md) for strict runtime verification details and host-hook boundaries.
 
@@ -300,7 +300,7 @@ Verification commands executed on `development/v1.0.0` (Python `3.12.3` / `3.12.
 
 | Check | Command | Status | Observed Result |
 | :--- | :--- | :--- | :--- |
-| Automated Test Suite (`tests/`) | `pytest tests/ -v` | **PASSED** | `39 passed` across unit, security, PreToolUse hook, multilingual, license, CLI, and demo regression tests |
+| Automated Test Suite (`tests/`) | `pytest tests/ -v` | **PASSED** | `40 passed` across unit, security, PreToolUse hook, multilingual, license, CLI, and demo regression tests |
 | Agent Skills Spec & Manifest Check | `python3 skills/qualityboard-ai/scripts/validate_skill.py skills/qualityboard-ai --json` | **PASSED** | `"valid": true`, `0` errors (`agents/openai.yaml` + canonical manifest validated) |
 | Installer Parity Verification | `install.py --install-hooks` + `--verify-only` in `/tmp/qa_e2e_verify` | **PASSED** | `32` files SHA-256 matched across `.agents/skills/` and `.claude/skills/` |
 | Controlled Calculator E2E & Subagents | 4 isolated `self` subagents (`CEO`, `CQO`, `CTO`, `CRO`) + live `unittest` PDCA cycles | **PASSED** | Plan v1 `REJECT` → v2 `APPROVE` (secret-verified) → Cycle 1 `FAIL` (`FND-01-01` `OPEN`) → Pause/Resume → Crash Recovery → Cycle 2 `PASS` (`VERIFIED_RESOLVED` → `COMPLETED`) |

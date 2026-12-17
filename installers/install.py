@@ -328,7 +328,8 @@ def uninstall_skill(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Install or verify QualityBoard AI skill for Antigravity, Codex, and Claude Code."
+        description="Install or verify QualityBoard AI skill for Antigravity, Codex, and Claude Code.",
+        allow_abbrev=False,
     )
     parser.add_argument(
         "--platform",
@@ -351,9 +352,14 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--uninstall", action="store_true", help="Remove installed skill links/copies.")
     parser.add_argument(
+        "--verify",
+        action="store_true",
+        help="Verify post-install SHA-256 parity and spec compliance (enabled by default).",
+    )
+    parser.add_argument(
         "--verify-only",
         action="store_true",
-        help="Verify SHA-256 parity and spec compliance of existing installations.",
+        help="Verify SHA-256 parity and spec compliance of existing installations without reinstalling.",
     )
     parser.add_argument(
         "--install-hooks",
@@ -380,7 +386,7 @@ def main(argv: list[str] | None = None) -> int:
             scope=args.scope,
             target_dir=args.target,
             mode=args.mode,
-            verify=not args.no_verify,
+            verify=args.verify or (not args.no_verify),
             install_hooks=args.install_hooks,
         )
         payload = {"action": "install", "results": res}
