@@ -1,0 +1,50 @@
+name: QualityBoard AI CI
+
+on:
+  push:
+    branches:
+      - main
+      - "development/**"
+  pull_request:
+    branches:
+      - main
+      - "development/**"
+
+permissions:
+  contents: read
+
+jobs:
+  validate-and-test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install pytest
+        run: python -m pip install --upgrade pip pytest
+
+      - name: Validate canonical Agent Skill specification
+        run: python skills/qualityboard-ai/scripts/validate_skill.py skills/qualityboard-ai --json
+
+      - name: Run automated pytest suite
+        run: python -m pytest tests/ -v
+
+      - name: Verify installer deployment for Antigravity, Codex, and Claude Code
+        run: |
+          mkdir -p /tmp/qb_ci_ws
+          python installers/install.py --platform all --scope project --target /tmp/qb_ci_ws --mode copy --verify --json
+          python skills/qualityboard-ai/scripts/validate_skill.py /tmp/qb_ci_ws/.agents/skills/qualityboard-ai
+          python skills/qualityboard-ai/scripts/validate_skill.py /tmp/qb_ci_ws/.claude/skills/qualityboard-ai
+
+      - name: Verify release ZIP packaging
+        run: python installers/package_release.py --output /tmp/qualityboard-ai-v1.0.0.zip --json
