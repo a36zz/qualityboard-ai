@@ -1,29 +1,40 @@
-# QualityBoard AI v1.0.0 — Release Notes (Pending Owner Approval)
+# QualityBoard AI v1.0.0 Release Notes (Candidate — Pending Owner Review)
 
-**Release Candidate Branch:** `development/v1.0.0`  
-**Author and Project Owner:** Ahmed Alansari  
-**Classification:** Source-Available Software (`PolyForm Noncommercial License 1.0.0`)  
-**Status:** Pending Owner Review, Acceptance, and Merge Approval
+- **Version:** `1.0.0`
+- **Branch:** `development/v1.0.0` (PR `#1`, pending independent re-audit and Owner approval)
+- **Author & Owner:** Ahmed Alansari
+- **Classification:** Source-Available AI Engineering Project (PolyForm Noncommercial License 1.0.0)
 
 ---
 
-## Highlights
+## Overview
 
-QualityBoard AI v1.0.0 introduces a complete, cross-platform Agent Skills governance framework transforming user-defined objectives into structured four-executive evaluations, Owner-approved action plans, and evidence-verified PDCA continuous quality improvement loops.
+QualityBoard AI v1.0.0 delivers a canonical cross-platform Agent Skills package (`skills/qualityboard-ai/`) and pure Python stdlib governance runtime enabling four specialized AI executives (**CEO**, **CQO**, **CTO**, **CRO**) to evaluate objectives, debate in structured board meetings, gate execution behind explicit human Owner approval, and execute evidence-verified PDCA continuous improvement loops.
 
-## Key Capabilities Included in v1.0.0
+---
 
-- **Canonical Cross-Platform Agent Skill (`skills/qualityboard-ai/`):** Compliant with the open `agentskills.io` specification, supporting Google Antigravity, OpenAI Codex (`agents/openai.yaml`), and Anthropic Claude Code via automated installers (`installers/`).
-- **Four-Executive Virtual Board:** Independent role specifications (`CEO`, `CQO`, `CTO`, `CRO`) enforcing non-groupthink deliberation, explicit assumptions/uncertainties, dissent preservation, and mandatory simulation disclosure when genuine subagents are unavailable.
-- **Five-Phase Governance State Machine & Fail-Closed Owner Gates:** Enforces Objective Intake, Independent Assessments, Board Meeting, Versioned Action Plan, and Explicit Human Owner Approval (`APPROVE` / `REJECT` / `AMEND` / `PAUSE` / `CANCEL`).
-- **PDCA Continuous Quality Loop:** Bounded `Plan -> Do -> Check -> Act` cycles with `max_iterations`, `time_limit_seconds`, `resource_limit`, `budget_limit_usd`, pause/resume/stop/emergency-stop controls, atomic duplicate-execution locking, and crash recovery.
-- **Persistent SQLite Memory & Hash-Chained Audit Log:** Local transactional SQLite storage (`WAL` mode) tracking objectives, assessments, meetings, versioned plans, approvals, PDCA cycles, KPI history, risks, findings, checksummed evidence, and SHA-256 chained audit events.
-- **Multilingual Input Understanding + English-Only Deliverables:** Normalizes English, Modern Standard Arabic, Gulf Arabic dialects, mixed Arabic-English, and informal requests while producing exclusively English repository and deliverable outputs.
-- **Security Safeguards:** Prompt-injection screening, workspace path confinement, symlink boundary validation, sensitive token/key redaction, read-only assessment mode, and dry-run simulation mode.
-- **10 Executive & Quality Report Templates + 3 Functional Demonstrations:** Ready-to-use report templates and synthetic demos for Software Quality Improvement, Data Quality Monitoring, and AI Output Evaluation.
-- **Licensing Governance:** Replaces initial repository scaffolding placeholder MIT `LICENSE` (`3f7c3c7`) with the official, unmodified **PolyForm Noncommercial License 1.0.0** accompanied by `COPYRIGHT.md`, `COMMERCIAL-LICENSING.md`, and `THIRD-PARTY-NOTICES.md` (pending Owner approval; non-retroactive regarding prior commit `3f7c3c7`).
+## Key Capabilities & Audit Remediation Highlights
 
-## Upgrade / Transition Notes
+1. **Empirical Measurement Enforcement (No Stubbed PASS Defaults):**
+   - Removed synthetic default KPI auto-PASS stubs; real execution requires `--live --metrics-file <json>` or a verified Python evaluator producing workspace-confined SHA-256 artifact checksums.
+   - Dry-run runs permanently record `SIMULATED_DRY_RUN` (`verified=False`) and never advance objectives to `COMPLETED`.
+2. **Strengthened Human Owner Gate & Host Guards:**
+   - Rejects AI actor/channel self-approvals, requires unambiguous confirmation phrases (flagging hedged or unclear phrases for clarification), and supports `QUALITYBOARD_OWNER_SECRET` (secret or HMAC-SHA256) plus `QUALITYBOARD_REQUIRE_HUMAN_TTY=1` interactive confirmation.
+   - Adds opt-in `PreToolUse` hook script ([pretool_guard.py](../skills/qualityboard-ai/scripts/pretool_guard.py)) and Antigravity / Claude hook templates (`--install-hooks`).
+3. **Verified Quality Finding Closure & Complete Historical Lineage:**
+   - `OPEN` quality findings transition to `VERIFIED_RESOLVED` exclusively when a non-dry-run cycle passes the corresponding KPI with verified SHA-256 evidence.
+   - `final-completion-report` preserves all historical assessments across cycle versions (`v1`, `v2`, ...), all board meetings, all plan versions, all Owner decisions, open/resolved findings, and full evidence verification ledgers.
+4. **Hardened Security & Multilingual Normalization:**
+   - Expanded secret redaction (Anthropic, OpenAI, Google, GitHub, AWS, Slack, JWT, Bearer, URI credentials, PEM keys).
+   - Multi-layer prompt-injection defense (NFKC + zero-width/bidi stripping, decoded Base64 payload scanning, HTML comments, role-prefix spoofing, and `wrap_untrusted_data` delimiter sandboxing).
+   - Full English normalization across all CLI/engine fields supporting English, MSA, Gulf Arabic, and mixed input while keeping committed files 100% English.
+5. **Exact Multi-Day Scheduling & Strict Packaging:**
+   - Preserves multi-day custom intervals (`48h`, `72h`, `36h`, `12h`) across plans, scheduler generators (`cron`, Windows Task Scheduler, `systemd` timers), and `--enforce-custom-hours` drift checks.
+   - Hardened `validate_skill.py` (`agents/openai.yaml` structural parsing + canonical manifest check) and `install.py` (`--verify-only` byte-for-byte SHA-256 parity).
 
-- **Important Licensing Notice:** Do not merge `development/v1.0.0` into `main` or publish a public release until the Owner has reviewed and approved the transition to `PolyForm-Noncommercial-1.0.0` and verified all deliverables.
-- **Platform Verification Honesty:** See `docs/compatibility.md` and `README.md` for exact `PASSED` vs `NOT TESTED` verification statuses per platform.
+---
+
+## Verification Summary & Limitations
+
+- Verified with `validate_skill.py`, 39 automated `pytest` tests (`tests/`), all 3 synthetic demos (`examples/`), and an isolated controlled bug-remediation E2E workflow (`/tmp/qa_e2e_verify`) using 4 isolated `self` subagents (`CEO`, `CQO`, `CTO`, `CRO`).
+- Live Codex CLI, Claude Code CLI, and fresh Antigravity desktop auto-discovery remain `NOT TESTED` on this host (`codex`, `claude`, `agy`, and `crontab` are not installed; mid-session remote `list_skills` does not dynamically reload).

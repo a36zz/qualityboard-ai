@@ -1,65 +1,63 @@
 # Installation Guide
 
-QualityBoard AI maintains a single canonical package at `skills/qualityboard-ai/` and provides automated installers for:
+Install QualityBoard AI from the single canonical package in `skills/qualityboard-ai/` to preserve identical governance scripts, schemas, and controls across supported platforms.
 
-- **Google Antigravity** (`.agents/skills/qualityboard-ai` in project, or `~/.gemini/config/skills/qualityboard-ai` user-wide)
-- **OpenAI Codex** (`.agents/skills/qualityboard-ai` in project, or `~/.agents/skills/qualityboard-ai` user-wide)
-- **Anthropic Claude Code** (`.claude/skills/qualityboard-ai` in project, or `~/.claude/skills/qualityboard-ai` user-wide)
+---
 
-## Prerequisites
+## 1. Prerequisites
 
-- Python `>= 3.10` (only the standard library is required).
-- Git (optional, for cloning the repository).
+- Python **3.10+** (verified on Python 3.12 with standard library `sqlite3`; no external `pip` packages or paid third-party APIs required)
+- Write permissions to target `.agents/skills/` (Antigravity / Codex) or `.claude/skills/` (Claude Code)
 
-## 1. Automated Installation (Recommended)
+---
 
-Clone the repository, then run the cross-platform installer targeting your project workspace or user configuration.
+## 2. Canonical Package Validation
+
+Always verify specification compliance, `agents/openai.yaml` structure, and manifest integrity before installing:
+
+```bash
+python3 skills/qualityboard-ai/scripts/validate_skill.py
+```
+
+---
+
+## 3. Automated Installation (Project or User Scope)
 
 ### Linux / macOS (`install.sh` or `install.py`)
 
 ```bash
-# Install for all three platforms into a target project workspace
-./installers/install.sh --platform all --scope project --target /path/to/your/project
+# Install into the current project workspace (.agents/skills/ & .claude/skills/)
+python3 installers/install.py --platform all --scope project --target /path/to/workspace
 
-# Or install for a specific platform into user home configuration
-python3 installers/install.py --platform antigravity --scope user
-python3 installers/install.py --platform codex --scope user
-python3 installers/install.py --platform claude --scope user
+# Install with optional PreToolUse host guard hooks (.agents/hooks.json & .claude/settings.json)
+python3 installers/install.py --platform all --scope project --target /path/to/workspace --install-hooks
+
+# Symlink canonical copy during active development
+bash installers/install.sh --platform antigravity --scope project --target /path/to/workspace --mode symlink
+
+# Verify existing installation SHA-256 parity without modifying files
+python3 installers/install.py --platform all --scope project --target /path/to/workspace --verify-only
+
+# Clean uninstall
+python3 installers/install.py --platform all --scope project --target /path/to/workspace --uninstall
 ```
 
 ### Windows PowerShell (`install.ps1`)
 
 ```powershell
-# Install for all platforms into your target project (copy mode is default)
-.\installers\install.ps1 -Platform all -Scope project -Target C:\path\to\your\project
+# Project install with post-install verification
+.\installers\install.ps1 -Platform all -Scope project -Target .
 
-# Install user-wide for Claude Code
-.\installers\install.ps1 -Platform claude -Scope user
+# Include opt-in PreToolUse host hooks
+.\installers\install.ps1 -Platform all -Scope project -Target . -InstallHooks
+
+# Verify SHA-256 file parity only
+.\installers\install.ps1 -Platform all -Scope project -Target . -VerifyOnly
 ```
 
-### Installer Options
+---
 
-| Flag | Values | Default | Purpose |
-| :--- | :--- | :--- | :--- |
-| `--platform` | `antigravity`, `codex`, `claude`, `all` | `all` | Target agent platform(s) |
-| `--scope` | `project`, `user` | `project` | Project directory vs. user home directory |
-| `--target` | `<directory>` | `.` | Target workspace when `--scope=project` |
-| `--mode` | `copy`, `symlink` | `copy` | Copy files (cross-OS safe) or create directory symlink |
-| `--verify` / `--no-verify` | flag | `--verify` | Validate installed `SKILL.md` against Agent Skills spec |
-| `--uninstall` | flag | `false` | Remove installed skill copy or symlink |
+## 4. Platform Hook Deployment Notes
 
-## 2. Manual Installation
-
-Copy `skills/qualityboard-ai/` into your platform's discovery path:
-
-- **Google Antigravity (Project):** `<project>/.agents/skills/qualityboard-ai/` (or declare `"entries": [{"path": "skills"}]` in `.agents/skills.json`)
-- **OpenAI Codex (Project):** `<project>/.agents/skills/qualityboard-ai/`
-- **Anthropic Claude Code (Project):** `<project>/.claude/skills/qualityboard-ai/`
-
-## 3. Post-Install Verification
-
-Validate any installed location using the bundled validator:
-
-```bash
-python3 skills/qualityboard-ai/scripts/validate_skill.py /path/to/installed/qualityboard-ai --json
-```
+- **Google Antigravity & Anthropic Claude Code:** Passing `--install-hooks` safely merges a `PreToolUse` rule calling `scripts/pretool_guard.py` into `.agents/hooks.json` or `.claude/settings.json` without overwriting existing hooks.
+- **OpenAI Codex:** Uses `.agents/skills/qualityboard-ai/` (including `agents/openai.yaml`), and currently does not implement `hooks.json`; configure `QUALITYBOARD_OWNER_SECRET` for secret-verified Owner sign-off.

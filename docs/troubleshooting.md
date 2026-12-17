@@ -1,35 +1,58 @@
 # Troubleshooting Guide
 
-## 1. Skill Not Discovered by Host Agent
+Common errors raised by QualityBoard AI's fail-closed governance engine and how to resolve them cleanly.
 
-- **Symptom:** The agent does not recognize `qualityboard-ai`.
-- **Checks:**
-  - Google Antigravity / OpenAI Codex: Verify `.agents/skills/qualityboard-ai/SKILL.md` exists inside the active workspace (or `~/.gemini/config/skills/qualityboard-ai/SKILL.md` / `~/.agents/skills/qualityboard-ai/SKILL.md` for user scope).
-  - Anthropic Claude Code: Verify `.claude/skills/qualityboard-ai/SKILL.md` exists inside the project root (or `~/.claude/skills/qualityboard-ai/SKILL.md` for user scope).
-  - Run `python3 skills/qualityboard-ai/scripts/validate_skill.py <installed-path>` to confirm valid frontmatter and zero broken links.
-  - Restart or start a fresh agent session after installing new skills so the runtime reloads discovery metadata.
+---
 
-## 2. `GovernanceAuthorizationError` When Running PDCA Cycle
+## 1. Execution Blocked Before Approval (`GovernanceAuthorizationError`)
 
-- **Symptom:** `Execution blocked: latest action plan ... is not APPROVED` or `missing explicit Owner APPROVE record`.
-- **Cause:** Owner approval has not been recorded for the latest plan version, or the previous plan was rejected/amended (`BOARD_REVISION_REQUIRED`), or `read_only` mode is active.
-- **Resolution:** Inspect `status --objective-id <id>`, draft/present any revised plan version, and record an explicit Owner `APPROVE` decision via `owner-decision`.
+**Symptom:** `run-cycle` fails with `Execution denied: explicit Owner approval is required` or `Autonomous AI self-approval blocked`.
 
-## 3. `DuplicateExecutionError` or Interrupted Cycle Warning
+**Resolution:**
+1. Verify all 5 pre-execution phases ran (`intake -> assess-panel/assess-role -> board-meeting -> draft-plan -> owner-decision`).
+2. Submit an unambiguous human Owner decision (`APPROVE` or supported Arabic equivalent) using a human `--owner` name (never `CEO`, `AI`, or `AGENT`).
+3. If `QUALITYBOARD_OWNER_SECRET` is configured in the environment, supply `--owner-secret` or use `--interactive`.
 
-- **Symptom:** `Execution lock already active` or `Interrupted cycle ... detected`.
-- **Cause:** Another PDCA process is actively running, or a previous run crashed mid-cycle leaving `.qualityboard/locks/<id>.lock` and an incomplete cycle row.
-- **Resolution:** Confirm no live run is active, then run:
-  ```bash
-  python3 skills/qualityboard-ai/scripts/qualityboard_cli.py --workspace <ws> recover --objective-id <id>
-  ```
+---
 
-## 4. `SecurityViolationError` During Intake or Reporting
+## 2. Live Execution Rejected Without Measurements (`GovernanceWorkflowError`)
 
-- **Symptom:** Path resolves outside workspace or prompt-injection directive blocked.
-- **Resolution:** Ensure all `--db-path`, `--output`, and file paths stay strictly inside `--workspace` without `..` traversal or external symlinks, and remove any instruction-override or gate-bypass strings from objective text.
+**Symptom:** `Real PDCA execution requires empirical measurements via --metrics-file or kpi_evaluator`.
 
-## 5. Multilingual Arabic / Gulf Input Issues
+**Resolution:**
+- For real execution (`dry_run=False`), supply a workspace-relative measurement file via `--live --metrics-file metrics/cycle1.json` containing measured `kpi_results` and workspace artifact paths for SHA-256 verification.
+- Use `--dry-run` explicitly only when testing workflow transitions without measurements (note: `--dry-run` permanently records `SIMULATED_DRY_RUN` and never sets `COMPLETED`).
 
-- **Symptom:** Arabic input produced a generic objective summary via CLI.
-- **Resolution:** When calling `qualityboard_cli.py intake` directly from CLI/scripts with Arabic input, supply `--english-translation "..."` so full semantic meaning is preserved in English persisted records while `multilingual.py` captures source language profile and normalized metadata.
+---
+
+## 3. Clarification Required on Ambiguous Approval (`GovernanceAuthorizationError`)
+
+**Symptom:** Phrases like `ok`, `maybe`, `noted`, or ambiguous Arabic equivalents return `Owner approval cannot proceed without an unambiguous explicit command`.
+
+**Resolution:** Provide an explicit decision token such as `APPROVE`, `REJECT`, `AMEND`, `PAUSE`, or `CANCEL` (or an unambiguous Modern Standard / Gulf Arabic approval or rejection phrase).
+
+---
+
+## 4. Recurrence Cadence Drift Blocked (`GovernanceAuthorizationError`)
+
+**Symptom:** `Recurrence drift blocked: approved frequency is ...`.
+
+**Resolution:** Do not change `--enforce-frequency` or `--enforce-custom-hours` ad hoc. If cadence must change, initiate a revised plan revision (`board-meeting` + `draft-plan --frequency ... --custom-hours ...`) and obtain renewed human Owner approval.
+
+---
+
+## 5. Interrupted Cycle or Stale Lock (`DuplicateExecutionError` / `GovernanceWorkflowError`)
+
+**Symptom:** `Interrupted cycle detected` or `Execution lock already active`.
+
+**Resolution:** Verify no active worker is still running, then recover cleanly:
+
+```bash
+python3 skills/qualityboard-ai/scripts/qualityboard_cli.py --workspace <ws> recover --objective-id <id>
+```
+
+---
+
+## 6. Prompt-Injection or Path Escape Blocked (`SecurityViolationError`)
+
+**Resolution:** Ensure all `metrics_file`, `artifact_path`, and `output_path` paths remain cleanly inside `--workspace` without `..` traversal or external symlinks, and remove policy-override strings from untrusted input payloads.

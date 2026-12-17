@@ -1,92 +1,117 @@
-# Getting Started
+# Getting Started with QualityBoard AI
 
-This guide walks you through running your first governed QualityBoard AI workflow from Objective Intake through Owner Approval and PDCA execution.
+Run a complete 5-phase executive governance cycle and evidence-verified PDCA loop locally using only Python 3.
 
-## Option A: Run a Complete Demonstration Scenario
+---
 
-Run any of the three synthetic demonstrations immediately:
-
-```bash
-python3 examples/01_software_quality_improvement/run_demo.py
-python3 examples/02_data_quality_monitoring/run_demo.py
-python3 examples/03_ai_output_evaluation/run_demo.py
-```
-
-## Option B: Step-by-Step CLI Walkthrough
-
-Set a local workspace directory (for example `/tmp/qb_quickstart`):
+## 1. Initialize Workspace Objective (Phase 01)
 
 ```bash
 CLI="skills/qualityboard-ai/scripts/qualityboard_cli.py"
 WS="/tmp/qb_quickstart"
-mkdir -p "$WS"
-```
 
-### 1. Phase 01 — Objective Intake
-
-```bash
 python3 "$CLI" --workspace "$WS" intake \
-  --objective-id quickstart-01 \
-  --title "API Regression Quality Gate" \
-  --objective "Audit regression test stability and eliminate flaky endpoints." \
-  --scope "Local test telemetry inside workspace only." \
-  --outcome "100% deterministic test pass rate" \
-  --criterion "test_pass_rate == 100%" \
+  --objective-id service-qa-01 \
+  --title "Service Reliability & Test Coverage Gate" \
+  --objective "Achieve 100% unit test pass rate with zero critical vulnerabilities every 48 hours." \
+  --scope "Local service repository under workspace root." \
+  --outcome "Zero failing unit tests and audited release gate" \
+  --criterion "unit_test_pass_rate_pct == 100.0" \
   --priority high \
-  --frequency daily \
-  --dry-run
+  --frequency custom \
+  --custom-hours 48
 ```
 
-### 2. Phase 02 — Independent Executive Assessments
+---
+
+## 2. Executive Assessments & Board Deliberation (Phases 02–03)
+
+When your host agent supports isolated subagents, spawn four separate role runs via `assess-role --mode subagent`. When running locally via CLI or single-session fallback, invoke the workspace-grounded simulated panel (disclosure is recorded automatically):
 
 ```bash
-python3 "$CLI" --workspace "$WS" assess-panel --objective-id quickstart-01
+python3 "$CLI" --workspace "$WS" assess-panel --objective-id service-qa-01
+python3 "$CLI" --workspace "$WS" board-meeting --objective-id service-qa-01
 ```
 
-*(Note: When running inside an AI agent host supporting isolated subagents, use `assess-role --execution-mode subagent` once per role; the CLI `assess-panel` command records `execution_mode=simulated_independent` with mandatory limitation disclosure.)*
+---
 
-### 3. Phase 03 — Convene Executive Board Meeting
-
-```bash
-python3 "$CLI" --workspace "$WS" board-meeting --objective-id quickstart-01
-```
-
-Generate Board Meeting Minutes:
-
-```bash
-python3 "$CLI" --workspace "$WS" report --objective-id quickstart-01 \
-  --type board-meeting-minutes --output "$WS/reports/board-meeting-minutes.md"
-```
-
-### 4. Phase 04 — Draft Strategic Action Plan
+## 3. Draft Strategic Action Plan & Review Packet (Phase 04)
 
 ```bash
 python3 "$CLI" --workspace "$WS" draft-plan \
-  --objective-id quickstart-01 \
-  --deliverable "Daily Quality Scorecard" \
-  --kpi '{"name": "Regression Pass Rate", "target": "100.0", "unit": "%"}' \
-  --criterion "Regression Pass Rate == 100.0%" \
+  --objective-id service-qa-01 \
+  --deliverable "Verified Test & Security Scorecard" \
+  --kpi '{"name":"Unit Test Pass Rate","target":"100.0","unit":"%"}' \
+  --criterion "Unit Test Pass Rate == 100.0%" \
   --max-iterations 3 \
-  --time-limit 300 \
-  --budget-limit 5.0
+  --time-limit-seconds 300 \
+  --budget-limit-usd 5.0
+
+python3 "$CLI" --workspace "$WS" report --objective-id service-qa-01 --type owner-approval-request
 ```
 
-### 5. Phase 05 — Mandatory Human Owner Approval
+Execution attempts before explicit Owner approval fail deterministically (`GovernanceAuthorizationError`).
 
-Attempting `run-cycle` before approval fails closed with `GovernanceAuthorizationError`. Approve explicitly:
+---
+
+## 4. Human Owner Decision (Phase 05)
 
 ```bash
 python3 "$CLI" --workspace "$WS" owner-decision \
-  --objective-id quickstart-01 \
+  --objective-id service-qa-01 \
   --decision "APPROVE" \
-  --owner-name "Ahmed Alansari" \
-  --rationale "Approved for bounded dry-run PDCA testing."
+  --owner "Ahmed Alansari" \
+  --rationale "Approved 48h empirical quality monitoring plan."
 ```
 
-### 6. Execute PDCA Loop & Generate Final Report
+*Note:* Ambiguous phrases (such as `maybe`, `noted`, or `ok`) and AI actor names (`CEO`, `AGENT`, etc.) are rejected cleanly.
+
+---
+
+## 5. Run Measured PDCA Cycle vs. Dry-Run Simulation (Phase 06)
+
+- **Dry-run walk-through (never advances objective to `COMPLETED`):**
 
 ```bash
-python3 "$CLI" --workspace "$WS" run-cycle --objective-id quickstart-01 --dry-run
-python3 "$CLI" --workspace "$WS" report --objective-id quickstart-01 \
-  --type final-completion-report --output "$WS/reports/final-completion-report.md"
+python3 "$CLI" --workspace "$WS" run-cycle --objective-id service-qa-01 --dry-run
+```
+
+- **Live empirical cycle (requires real measurements in `--metrics-file` inside workspace):**
+
+```bash
+mkdir -p "$WS/metrics"
+echo "Test run log evidence" > "$WS/metrics/test_output.log"
+SHA=$(sha256sum "$WS/metrics/test_output.log" | awk '{print $1}')
+
+cat > "$WS/metrics/cycle1.json" <<EOF
+{
+  "actions_executed": ["Executed workspace pytest suite cleanly."],
+  "evidence": [
+    {
+      "evidence_type": "test_run_log",
+      "description": "Pytest execution log verified on disk",
+      "artifact_path": "metrics/test_output.log",
+      "checksum_sha256": "$SHA",
+      "verified": true
+    }
+  ],
+  "kpi_results": [
+    {"name": "Unit Test Pass Rate", "target": "100.0", "actual": "100.0", "unit": "%", "status": "PASS"}
+  ]
+}
+EOF
+
+python3 "$CLI" --workspace "$WS" run-cycle \
+  --objective-id service-qa-01 \
+  --live \
+  --metrics-file metrics/cycle1.json
+```
+
+Render the full historical report preserving every cycle, plan version, finding, and checksum ledger:
+
+```bash
+python3 "$CLI" --workspace "$WS" report \
+  --objective-id service-qa-01 \
+  --type final-completion-report \
+  --output reports/final-completion-report.md
 ```

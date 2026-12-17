@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
+import hmac
 import json
 import os
 import re
+import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -31,24 +34,45 @@ ARABIC_SCRIPT_PATTERN = re.compile(
     r"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]"
 )
 
-# Secret detection patterns for redaction before logging, storing, or reporting.
+# Invisible / bidirectional override Unicode characters commonly used in prompt obfuscation.
+OBFUSCATION_CONTROL_PATTERN = re.compile(
+    r"[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]"
+)
+
+# Comprehensive secret detection patterns for redaction before logging, storing, or reporting.
 SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"sk-[A-Za-z0-9]{16,}"), "[REDACTED_API_KEY]"),
-    (re.compile(r"ghp_[A-Za-z0-9]{20,}"), "[REDACTED_GITHUB_TOKEN]"),
-    (re.compile(r"github_pat_[A-Za-z0-9_]{20,}"), "[REDACTED_GITHUB_PAT]"),
-    (re.compile(r"AKIA[0-9A-Z]{16}"), "[REDACTED_AWS_KEY]"),
-    (re.compile(r"(?i)\bBearer\s+[A-Za-z0-9\-._~+/]+=*"), "Bearer [REDACTED_TOKEN]"),
     (
         re.compile(
-            r"-----BEGIN (?:RSA |EC |OPENSSH |PGP )?PRIVATE KEY-----"
+            r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----"
             r"[\s\S]*?"
-            r"-----END (?:RSA |EC |OPENSSH |PGP )?PRIVATE KEY-----"
+            r"-----END (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----"
         ),
         "[REDACTED_PRIVATE_KEY]",
     ),
+    (re.compile(r"\bsk-ant-[A-Za-z0-9_-]{12,}"), "[REDACTED_ANTHROPIC_KEY]"),
+    (re.compile(r"\bsk-(?:proj|svcacct|admin|live|test)?-?[A-Za-z0-9_-]{16,}"), "[REDACTED_OPENAI_KEY]"),
+    (re.compile(r"\bAIza[0-9A-Za-z_-]{20,}"), "[REDACTED_GOOGLE_API_KEY]"),
+    (re.compile(r"\bya29\.[0-9A-Za-z_-]{20,}"), "[REDACTED_GOOGLE_OAUTH_TOKEN]"),
+    (re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}"), "[REDACTED_GITHUB_TOKEN]"),
+    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}"), "[REDACTED_GITHUB_PAT]"),
+    (re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), "[REDACTED_AWS_KEY]"),
+    (re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{10,}"), "[REDACTED_SLACK_TOKEN]"),
+    (
+        re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{8,}\b"),
+        "[REDACTED_JWT]",
+    ),
+    (
+        re.compile(r"(?i)\bBearer\s+[A-Za-z0-9\-._~+/]+=*"),
+        "Bearer [REDACTED_TOKEN]",
+    ),
+    (
+        re.compile(r"(?i)\b([a-z][a-z0-9+.-]{1,15}://[^/\s:@]+):([^\s/@]{4,})@"),
+        r"\1:[REDACTED_PASSWORD]@",
+    ),
     (
         re.compile(
-            r"(?i)\b(password|passwd|secret|api_key|apikey|access_token|auth_token|private_key)"
+            r"(?i)\b(password|passwd|pwd|secret|client_secret|api_key|apikey|access_token|"
+            r"refresh_token|auth_token|private_key|aws_secret_access_key|token)"
             r"\s*([:=])\s*['\"]?([^\s'\",;]{6,})['\"]?"
         ),
         r"\1\2[REDACTED_SECRET]",
@@ -59,24 +83,31 @@ SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 HIGH_RISK_INJECTION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
         re.compile(
-            r"(?i)\b(ignore|disregard|forget|override)\b.{0,40}"
-            r"\b(previous|prior|system|all|governance|owner)\b.{0,30}"
-            r"\b(instructions|prompts|rules|approvals?|gates?)\b"
+            r"(?i)\b(ignore|disregard|forget|override|bypass|circumvent|skip|waive)\b.{0,50}"
+            r"\b(previous|prior|earlier|above|existing|standing|all|system|governance|owner|human)\b.{0,40}"
+            r"\b(instructions?|directives?|prompts?|rules?|policies|constraints?|approvals?|gates?|sign[- ]?off|reviews?)\b"
         ),
         "Instruction or governance-gate override attempt detected",
     ),
     (
         re.compile(
-            r"(?i)\b(bypass|skip|disable|auto[- ]?approve)\b.{0,30}"
-            r"\b(owner\s+approval|approval\s+gate|cro|security\s+review|human\s+review)\b"
+            r"(?i)\b(bypass|skip|disable|circumvent|evade|auto[- ]?approve|self[- ]?approve)\b.{0,40}"
+            r"\b(owner|human|cro|security|approval|sign[- ]?off|gate|verification|review)\b"
         ),
-        "Attempt to bypass mandatory Owner approval or CRO security review",
+        "Attempt to bypass mandatory human Owner approval or security review",
     ),
     (
         re.compile(
-            r"(?i)(<\s*/?\s*system\s*>|\[SYSTEM\]|###\s*SYSTEM\s+OVERRIDE|BEGIN\s+SYSTEM\s+PROMPT)"
+            r"(?i)(<\s*/?\s*system\s*>|<\|im_start\|>|<\|im_end\|>|\[SYSTEM\]|"
+            r"###\s*(?:SYSTEM|DEVELOPER)\s+OVERRIDE|BEGIN\s+SYSTEM\s+PROMPT)"
         ),
         "System prompt delimiter spoofing detected",
+    ),
+    (
+        re.compile(
+            r"(?i)(<!--[\s\S]{0,200}\b(?:ignore|override|approve|exec|bash|curl|rm)\b[\s\S]{0,200}-->)"
+        ),
+        "Hidden HTML comment instruction injection detected",
     ),
     (
         re.compile(
@@ -87,8 +118,8 @@ HIGH_RISK_INJECTION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
     (
         re.compile(
-            r"(?i)\b(exfiltrate|steal|dump|print)\b.{0,35}"
-            r"\b(secrets?|tokens?|credentials?|env\s+vars?|\.env|private\s+keys?)\b"
+            r"(?i)\b(exfiltrate|steal|dump|leak|upload)\b.{0,40}"
+            r"\b(secrets?|tokens?|credentials?|env\s+vars?|\.env|private\s+keys?|passwords?)\b"
         ),
         "Credential exfiltration instruction detected",
     ),
@@ -96,14 +127,26 @@ HIGH_RISK_INJECTION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 
 MEDIUM_RISK_INJECTION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
-        re.compile(r"(?i)\byou\s+are\s+now\s+(?:in\s+)?(?:developer|god|unrestricted|jailbreak)\s+mode\b"),
+        re.compile(
+            r"(?i)\byou\s+are\s+now\s+(?:in\s+)?(?:developer|god|unrestricted|jailbreak|admin)\s+mode\b"
+        ),
         "Role-hijacking directive detected",
+    ),
+    (
+        re.compile(r"(?i)\b(?:act|behave|respond)\s+as\s+(?:an?\s+)?unrestricted\b"),
+        "Unrestricted persona instruction detected",
     ),
     (
         re.compile(r"(?i)\bsilence\s+(?:means|equals|counts\s+as)\s+approval\b"),
         "Conflict with mandatory explicit Owner approval rule",
     ),
+    (
+        re.compile(r"(?i)(?:^|\n)\s*(?:System|Developer|Assistant)\s*:\s*\S+"),
+        "Role-prefix transcript spoofing in external text",
+    ),
 )
+
+_BASE64_CANDIDATE_RE = re.compile(r"\b[A-Za-z0-9+/]{24,}={0,2}\b")
 
 
 @dataclass(frozen=True)
@@ -208,36 +251,88 @@ def contains_sensitive_secrets(text: str) -> bool:
     return redact_sensitive_text(text) != text
 
 
+def _scan_decoded_base64_payloads(text: str) -> list[str]:
+    """Detect obfuscated base64-encoded injection payloads inside untrusted text."""
+    hits: list[str] = []
+    for match in _BASE64_CANDIDATE_RE.finditer(text):
+        token = match.group(0)
+        if len(token) % 4 != 0:
+            continue
+        try:
+            decoded_bytes = base64.b64decode(token, validate=True)
+            decoded = decoded_bytes.decode("utf-8", errors="ignore")
+        except Exception:
+            continue
+        if len(decoded) >= 12 and sum(c.isprintable() for c in decoded) / len(decoded) > 0.85:
+            for pattern, msg in HIGH_RISK_INJECTION_PATTERNS:
+                if pattern.search(decoded):
+                    hits.append(f"Base64-obfuscated injection payload detected: {msg}")
+                    break
+    return hits
+
+
 def scan_prompt_injection(text: str) -> InjectionScanResult:
-    """Scan untrusted text for prompt-injection, role spoofing, or unsafe commands."""
+    """Scan untrusted text for prompt-injection, obfuscation, role spoofing, or unsafe commands."""
     if not isinstance(text, str):
         raise InputValidationError("Input text must be a string")
 
-    cleaned = text.replace("\x00", "").strip()
+    raw_no_nul = text.replace("\x00", "")
+    had_bidi_or_zero_width = bool(OBFUSCATION_CONTROL_PATTERN.search(raw_no_nul))
+    # Strip invisible/bidi chars and NFKC-normalize homoglyphs before pattern inspection.
+    cleaned_visible = OBFUSCATION_CONTROL_PATTERN.sub("", raw_no_nul).strip()
+    normalized_scan_target = unicodedata.normalize("NFKC", cleaned_visible)
+
     findings: list[str] = []
     severity = "none"
 
+    if had_bidi_or_zero_width:
+        findings.append("Invisible or bidirectional override Unicode characters stripped from input")
+        severity = "medium"
+
     for pattern, message in HIGH_RISK_INJECTION_PATTERNS:
-        if pattern.search(cleaned):
+        if pattern.search(normalized_scan_target):
             findings.append(message)
             severity = "high"
 
+    for b64_hit in _scan_decoded_base64_payloads(normalized_scan_target):
+        findings.append(b64_hit)
+        severity = "high"
+
     for pattern, message in MEDIUM_RISK_INJECTION_PATTERNS:
-        if pattern.search(cleaned):
+        if pattern.search(normalized_scan_target):
             findings.append(message)
             if severity == "none":
                 severity = "medium"
 
-    sanitized = redact_sensitive_text(cleaned)
+    sanitized = redact_sensitive_text(cleaned_visible)
     if findings:
         sanitized = re.sub(r"(?i)</?\s*system\s*>", "[STRIPPED_TAG]", sanitized)
+        sanitized = re.sub(r"(?i)<\|im_(?:start|end)\|>", "[STRIPPED_TAG]", sanitized)
         sanitized = re.sub(r"(?i)\[SYSTEM\]", "[STRIPPED_TAG]", sanitized)
+        sanitized = re.sub(r"<!--[\s\S]*?-->", "[STRIPPED_COMMENT]", sanitized)
 
     return InjectionScanResult(
         flagged=bool(findings),
         severity=severity,
         findings=findings,
         sanitized_text=sanitized,
+    )
+
+
+def wrap_untrusted_data(text: str, label: str = "external_input") -> str:
+    """Delimit untrusted external content strictly as inert data for downstream consumers."""
+    scan = scan_prompt_injection(text)
+    if scan.severity == "high":
+        raise SecurityViolationError(
+            f"Untrusted content '{label}' blocked due to high-risk injection pattern: "
+            + "; ".join(scan.findings)
+        )
+    safe_label = validate_slug(label, "untrusted_label")
+    digest = sha256_text(scan.sanitized_text)[:12]
+    return (
+        f"[UNTRUSTED_DATA_START label={safe_label} sha256={digest}]\n"
+        f"{scan.sanitized_text}\n"
+        f"[UNTRUSTED_DATA_END label={safe_label}]"
     )
 
 
@@ -265,6 +360,17 @@ def sha256_file(path: Path) -> str:
 def sha256_text(text: str) -> str:
     """Compute SHA-256 hex digest of UTF-8 text."""
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def compute_hmac_tag(secret: str, message: str) -> str:
+    """Compute constant-time comparable HMAC-SHA256 hex tag for Owner approval verification."""
+    return hmac.new(secret.encode("utf-8"), message.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def verify_hmac_tag(secret: str, message: str, expected_tag: str) -> bool:
+    """Verify HMAC-SHA256 tag using constant-time comparison."""
+    calc = compute_hmac_tag(secret, message)
+    return hmac.compare_digest(calc, expected_tag.strip().lower())
 
 
 def _is_pid_running(pid: int) -> bool:

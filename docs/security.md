@@ -1,44 +1,43 @@
-# Security Architecture and Threat Model
+# Security Architecture & Host-Level Enforcement Boundaries
 
-This document details QualityBoard AI's threat model and implemented safeguards across `skills/qualityboard-ai/scripts/security.py`, `storage.py`, and `governance.py`.
+QualityBoard AI implements defense-in-depth across host-level hook guards (where supported by the host runtime), deterministic Python state-machine enforcement, SQLite integrity, and input/secret hardening.
 
-## 1. Security Objectives
+---
 
-1. **Human Authority Integrity:** Prevent AI agents or untrusted inputs from executing unauthorized actions or bypassing human Owner sign-off.
-2. **Workspace Isolation:** Confine all reads/writes/artifacts to authorized workspace directories.
-3. **Secret Hygiene:** Prevent credentials, tokens, or private keys from leaking into SQLite tables, audit logs, or Markdown reports.
-4. **Tamper Evidence:** Maintain verifiable cryptographic lineage across governance transitions.
-5. **Safe Failure & Concurrency:** Recover cleanly from interrupted PDCA cycles and block duplicate concurrent executions.
+## 1. Threat Model & Implemented Controls
 
-## 2. Control Details
+| Security Domain | Mechanism | Module / Artifact |
+| :--- | :--- | :--- |
+| **Owner Approval Gate** | Rejects AI/agent impersonation (`CEO`, `CQO`, `CTO`, `CRO`, `AI`, `AGENT`, `SUBAGENT`, etc.) and blocked autonomous channels; enforces `QUALITYBOARD_OWNER_SECRET` (secret or HMAC tag match), `QUALITYBOARD_REQUIRE_HUMAN_TTY=1` interactive TTY gate, and cryptographic `approval_challenge` token when enabled | `governance.py`, `security.py` |
+| **Host-Level PreToolUse Hooks** | Opt-in deterministic hook script inspecting shell tool payloads (`PreToolUse`) to block pre-approval `run-cycle`, live runs lacking `--metrics-file`, AI self-approval, and raw `sqlite3` tampering against `.qualityboard/qualityboard.db` | `scripts/pretool_guard.py`, `assets/hooks/antigravity-hooks.json`, `assets/hooks/claude-settings-hooks.json` |
+| **Measurement Integrity** | Removes all stubbed KPI auto-PASS logic; live cycles require `--metrics-file` or `kpi_evaluator` with workspace-confined SHA-256 checksums; `--dry-run` is permanently tagged `SIMULATED_DRY_RUN` (`verified=False`) | `governance.py`, `reports.py` |
+| **Prompt-Injection Defense** | `scan_prompt_injection()` with NFKC compatibility normalization + zero-width/bidi control character stripping, Base64 decoded payload scanning, HTML-comment/system-role spoofing detection, synonym coverage, and `wrap_untrusted_data()` checksummed delimiter sandboxing | `security.py`, `governance.py` |
+| **Sensitive Data Redaction** | Redacts Anthropic (`sk-ant-...`), OpenAI (`sk-...`), Google (`AIza...`, `ya29...`), GitHub (`ghp_/gho_/github_pat_...`), AWS (`AKIA/ASIA`), Slack (`xox...`), JWTs, Bearer tokens, URL basic-auth passwords, PEM private keys, and `password=/api_key=/secret=` assignments | `security.py`, `storage.py`, `reports.py` |
+| **Path Confinement** | `resolve_safe_path()` checks `Path.resolve()`, ancestor symlinks, and strict containment inside `workspace_root` | `security.py` |
+| **Concurrency & Tamper Audit** | `O_CREAT \| O_EXCL` `.lock` files (`ExecutionLock`) with PID/TTL metadata; sequential SHA-256 hash-chained `audit_log` verified by `verify_audit_chain()` | `security.py`, `storage.py` |
 
-### 2.1 Fail-Closed Approval Gates
-`execute_pdca_cycle()` performs five independent checks before acquiring a run lock:
-- Objective status must be `APPROVED` (never `AWAITING_OWNER_APPROVAL`, `BOARD_REVISION_REQUIRED`, `PAUSED`, `STOPPED`, `EMERGENCY_STOPPED`, `CANCELLED`, or `COMPLETED`).
-- `read_only` mode must be `False`.
-- Latest action plan status must be `APPROVED`.
-- An `approval_records` row with `decision == 'APPROVE'` must exist for that exact `(plan_id, plan_version)`.
-- Iteration count, cumulative budget spend, and resource metrics must all remain within approved plan ceilings.
+---
 
-### 2.2 Prompt-Injection Detection & Quarantine
-`scan_prompt_injection()` evaluates untrusted intake text, scope proposals, outcomes, and criteria against high-risk and medium-risk signatures:
-- **High-Risk (Blocked Immediately):** Instruction overrides (`ignore previous instructions`), gate-bypass attempts (`auto-approve`, `skip CRO`), delimiter spoofing (`<system>`, `[SYSTEM]`, `### SYSTEM OVERRIDE`), destructive shell commands, and credential-exfiltration directives raise `SecurityViolationError` and log `PROMPT_INJECTION_BLOCKED`.
-- **Medium-Risk (Sanitized + Logged):** Suspicious role-hijacking or implicit-approval phrasing is sanitized, flagged in the response, and recorded in the CRO Risk Register (`RSK-SEC-INJ-01`).
+## 2. Optional Cryptographic Owner Verification
 
-### 2.3 Path Confinement & Symlink Protection
-`resolve_safe_path()` enforces:
-- Rejection of null bytes (`\x00`) and invalid slug characters (`validate_slug()`).
-- Ancestor symlink inspection preventing symlinks inside the workspace from escaping to external host paths.
-- Canonical `Path.resolve()` containment verifying `target.relative_to(workspace_root)` succeeds.
+To strengthen approval isolation beyond workspace state checks, configure an environment secret held outside agent instructions:
 
-### 2.4 Sensitive Data Redaction
-`redact_sensitive_text()` and `redact_structure()` automatically scrub `sk-...`, `ghp_...`, `github_pat_...`, `AKIA...`, `Bearer ...`, PEM private key blocks, and `password=/api_key=/token=` assignments prior to database writes, audit logs, and Markdown report generation.
+```bash
+export QUALITYBOARD_OWNER_SECRET="your-private-owner-passphrase"
+# Optional strict interactive terminal & challenge checks:
+export QUALITYBOARD_REQUIRE_HUMAN_TTY=1
+export QUALITYBOARD_REQUIRE_CHALLENGE=1
+```
 
-### 2.5 Tamper-Evident Hash-Chained Audit Log
-Every row in `audit_log` hashes `prev_hash | id | objective_id | event_type | actor | detail_json | created_at` using SHA-256. Running `store.verify_audit_chain()` detects retroactive modification, deletion, or reordering of audit records.
+When `QUALITYBOARD_OWNER_SECRET` is set, `owner-decision --decision APPROVE` requires either `--owner-secret <secret>` or an HMAC-SHA256 tag over `<objective_id>:<plan_version>:APPROVE` computed via `scripts.security.compute_hmac_tag()`.
 
-## 3. Known Security Limitations
+---
 
-- Prompt-injection heuristics mitigate known attack patterns in structured inputs; they cannot replace host agent sandboxing when an LLM processes arbitrary untrusted files directly.
-- Software licensing (`PolyForm-Noncommercial-1.0.0`) governs legal rights and does not prevent unauthorized copying technically.
-- Local SQLite persistence relies on host OS filesystem permissions; never commit `.qualityboard/` or `*.db` files to GitHub.
+## 3. Honest Disclosure: Host Enforcement Limitations
+
+QualityBoard AI documents all trust boundaries transparently:
+
+1. **Antigravity & Claude Code (`PreToolUse` Hooks):** When `--install-hooks` deploys `.agents/hooks.json` or `.claude/settings.json`, the host runtime evaluates `scripts/pretool_guard.py` before shell tool execution. However, if a user configures project hooks locally in Antigravity/Claude Code without organization-level policy enforcement, disabling or editing hook JSON files or running direct commands manually outside the agent remains under OS user permissions.
+2. **OpenAI Codex:** Codex uses `.agents/skills/` for skill discovery and does **not** support `hooks.json` `PreToolUse` interception. In Codex or plain shells, approval enforcement relies on `governance.py` state checks plus OS user isolation or `QUALITYBOARD_OWNER_SECRET`.
+3. **Same-UID Local Shell Access:** Any process running as the exact same OS user without container/VM sandboxing can theoretically access local workspace files directly on disk. Hard cryptographic enforcement against a malicious local process running as the same UID requires running QualityBoard storage under an isolated service user or requiring out-of-band HMAC signatures validated via `QUALITYBOARD_OWNER_SECRET`.
+4. **Never-Committed Secret Hygiene:** `.gitignore` ignores `.qualityboard/`, `runtime_state/`, `*.db`, `*.lock`, and test scratch outputs so runtime artifacts and private state never enter Git history.

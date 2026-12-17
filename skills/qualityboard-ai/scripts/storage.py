@@ -17,7 +17,7 @@ from .security import (
     utc_now_iso,
 )
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 SCHEMA_SQL = """
 PRAGMA foreign_keys = ON;
@@ -38,6 +38,7 @@ CREATE TABLE IF NOT EXISTS objectives (
     resources_json TEXT NOT NULL,
     priority TEXT NOT NULL,
     execution_frequency TEXT NOT NULL,
+    custom_interval_hours INTEGER NOT NULL DEFAULT 24,
     success_criteria_json TEXT NOT NULL,
     source_language TEXT NOT NULL,
     translation_note TEXT NOT NULL,
@@ -105,6 +106,7 @@ CREATE TABLE IF NOT EXISTS action_plans (
     risk_register_summary_json TEXT NOT NULL,
     resource_requirements_json TEXT NOT NULL,
     execution_frequency TEXT NOT NULL,
+    custom_interval_hours INTEGER NOT NULL DEFAULT 24,
     escalation_rules_json TEXT NOT NULL,
     max_iterations INTEGER NOT NULL,
     time_limit_seconds INTEGER NOT NULL,
@@ -112,6 +114,7 @@ CREATE TABLE IF NOT EXISTS action_plans (
     budget_limit_usd REAL NOT NULL,
     stop_conditions_json TEXT NOT NULL,
     material_change_flag INTEGER NOT NULL DEFAULT 0,
+    approval_challenge_hash TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     UNIQUE(objective_id, version)
 );
@@ -123,6 +126,7 @@ CREATE TABLE IF NOT EXISTS approval_records (
     plan_version INTEGER NOT NULL,
     decision TEXT NOT NULL,
     owner_name TEXT NOT NULL,
+    approval_channel TEXT NOT NULL DEFAULT 'owner_verified',
     decision_source_language TEXT NOT NULL,
     rationale TEXT NOT NULL,
     amendments_requested_json TEXT NOT NULL,
@@ -194,12 +198,15 @@ CREATE TABLE IF NOT EXISTS quality_findings (
     objective_id TEXT NOT NULL REFERENCES objectives(id) ON DELETE CASCADE,
     cycle_id TEXT,
     finding_code TEXT NOT NULL,
+    kpi_name TEXT NOT NULL DEFAULT '',
     severity TEXT NOT NULL,
     title TEXT NOT NULL,
     description TEXT NOT NULL,
     acceptance_criterion_ref TEXT NOT NULL,
     status TEXT NOT NULL,
     evidence_summary TEXT NOT NULL,
+    resolved_cycle_id TEXT NOT NULL DEFAULT '',
+    resolution_evidence_ref TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -283,9 +290,17 @@ class QualityBoardStore:
             conn.close()
 
     def initialize(self) -> None:
-        """Create schema tables if missing and record schema version."""
+        """Create schema tables if missing and apply additive v2 column migrations cleanly."""
         with self.connect() as conn:
             conn.executescript(SCHEMA_SQL)
+            self._ensure_column(conn, "objectives", "custom_interval_hours", "INTEGER NOT NULL DEFAULT 24")
+            self._ensure_column(conn, "action_plans", "custom_interval_hours", "INTEGER NOT NULL DEFAULT 24")
+            self._ensure_column(conn, "action_plans", "approval_challenge_hash", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(conn, "approval_records", "approval_channel", "TEXT NOT NULL DEFAULT 'owner_verified'")
+            self._ensure_column(conn, "quality_findings", "kpi_name", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(conn, "quality_findings", "resolved_cycle_id", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(conn, "quality_findings", "resolution_evidence_ref", "TEXT NOT NULL DEFAULT ''")
+
             existing = conn.execute(
                 "SELECT version FROM schema_migrations WHERE version = ?", (SCHEMA_VERSION,)
             ).fetchone()
@@ -294,6 +309,12 @@ class QualityBoardStore:
                     "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
                     (SCHEMA_VERSION, utc_now_iso()),
                 )
+
+    @staticmethod
+    def _ensure_column(conn: sqlite3.Connection, table: str, column: str, col_def: str) -> None:
+        cols = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        if column not in cols:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_def}")
 
     def append_audit_event(
         self,
@@ -325,7 +346,7 @@ class QualityBoardStore:
         if conn is not None:
             _insert(conn)
         else:
-            with self.connect() as c:
+            with self.connect(immediate=True) as c:
                 _insert(c)
         return event_id
 
@@ -354,15 +375,15 @@ class QualityBoardStore:
         _assert_english_text(record["title"], "title")
         _assert_english_text(record["normalized_objective_en"], "normalized_objective_en")
         _assert_english_text(record["scope"], "scope")
-        with self.connect() as conn:
+        with self.connect(immediate=True) as conn:
             conn.execute(
                 """
                 INSERT INTO objectives (
                     id, title, normalized_objective_en, expected_outcomes_json, scope,
                     constraints_json, resources_json, priority, execution_frequency,
-                    success_criteria_json, source_language, translation_note, status,
-                    read_only, dry_run, active_plan_version, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    custom_interval_hours, success_criteria_json, source_language, translation_note,
+                    status, read_only, dry_run, active_plan_version, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     record["id"],
@@ -374,6 +395,7 @@ class QualityBoardStore:
                     _to_json(record["resources"]),
                     record["priority"],
                     record["execution_frequency"],
+                    int(record.get("custom_interval_hours", 24)),
                     _to_json(record["success_criteria"]),
                     record["source_language"],
                     record["translation_note"],
@@ -415,7 +437,7 @@ class QualityBoardStore:
         reason: str = "",
     ) -> None:
         now = utc_now_iso()
-        with self.connect() as conn:
+        with self.connect(immediate=True) as conn:
             if active_plan_version is not None:
                 conn.execute(
                     "UPDATE objectives SET status = ?, active_plan_version = ?, updated_at = ? WHERE id = ?",
@@ -539,36 +561,21 @@ class QualityBoardStore:
                 "SELECT * FROM executive_assessments WHERE objective_id = ? AND cycle_version = ? ORDER BY role ASC",
                 (objective_id, cycle_version),
             ).fetchall()
-        return [
-            {
-                "id": r["id"],
-                "objective_id": r["objective_id"],
-                "cycle_version": r["cycle_version"],
-                "role": r["role"],
-                "execution_mode": r["execution_mode"],
-                "limitation_disclosed": bool(r["limitation_disclosed"]),
-                "limitation_note": r["limitation_note"],
-                "summary": r["summary"],
-                "findings": json.loads(r["findings_json"]),
-                "recommendations": json.loads(r["recommendations_json"]),
-                "challenges": json.loads(r["challenges_json"]),
-                "assumptions": json.loads(r["assumptions_json"]),
-                "uncertainties": json.loads(r["uncertainties_json"]),
-                "alternatives": json.loads(r["alternatives_json"]),
-                "measurable_outcomes": json.loads(r["measurable_outcomes_json"]),
-                "objection_logged": bool(r["objection_logged"]),
-                "objection_detail": r["objection_detail"],
-                "confidence": r["confidence"],
-                "created_at": r["created_at"],
-            }
-            for r in rows
-        ]
+        return [self._decode_assessment(r) for r in rows]
+
+    def get_all_assessments(self, objective_id: str) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM executive_assessments WHERE objective_id = ? ORDER BY cycle_version ASC, role ASC",
+                (objective_id,),
+            ).fetchall()
+        return [self._decode_assessment(r) for r in rows]
 
     def save_board_meeting(self, meeting: dict[str, Any]) -> str:
         meeting_id = meeting.get("id") or _new_id("mtg")
         _assert_english_text(meeting["risk_analysis_summary"], "risk_analysis_summary")
         _assert_english_text(meeting["minutes_summary"], "minutes_summary")
-        with self.connect() as conn:
+        with self.connect(immediate=True) as conn:
             conn.execute(
                 """
                 INSERT INTO board_meetings (
@@ -620,29 +627,21 @@ class QualityBoardStore:
                 ).fetchone()
         if row is None:
             return None
-        return {
-            "id": row["id"],
-            "objective_id": row["objective_id"],
-            "cycle_version": row["cycle_version"],
-            "agenda": json.loads(row["agenda_json"]),
-            "executive_positions": json.loads(row["executive_positions_json"]),
-            "discussion_points": json.loads(row["discussion_points_json"]),
-            "challenges_and_objections": json.loads(row["challenges_and_objections_json"]),
-            "alternative_solutions": json.loads(row["alternative_solutions_json"]),
-            "risk_analysis_summary": row["risk_analysis_summary"],
-            "final_recommendations": json.loads(row["final_recommendations_json"]),
-            "dissenting_opinions": json.loads(row["dissenting_opinions_json"]),
-            "assigned_responsibilities": json.loads(row["assigned_responsibilities_json"]),
-            "resolutions": json.loads(row["resolutions_json"]),
-            "minutes_summary": row["minutes_summary"],
-            "held_at": row["held_at"],
-        }
+        return self._decode_meeting(row)
+
+    def get_all_board_meetings(self, objective_id: str) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM board_meetings WHERE objective_id = ? ORDER BY cycle_version ASC, held_at ASC",
+                (objective_id,),
+            ).fetchall()
+        return [self._decode_meeting(r) for r in rows]
 
     def save_action_plan(self, plan: dict[str, Any]) -> str:
         plan_id = plan.get("id") or _new_id("pln")
         _assert_english_text(plan["objective_summary"], "objective_summary")
         _assert_english_text(plan["approved_scope_proposal"], "approved_scope_proposal")
-        with self.connect() as conn:
+        with self.connect(immediate=True) as conn:
             conn.execute(
                 """
                 INSERT INTO action_plans (
@@ -650,10 +649,10 @@ class QualityBoardStore:
                     approved_scope_proposal, deliverables_json, responsibilities_json,
                     kpis_json, quality_standards_json, acceptance_criteria_json,
                     risk_register_summary_json, resource_requirements_json,
-                    execution_frequency, escalation_rules_json, max_iterations,
+                    execution_frequency, custom_interval_hours, escalation_rules_json, max_iterations,
                     time_limit_seconds, resource_limit_json, budget_limit_usd,
-                    stop_conditions_json, material_change_flag, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    stop_conditions_json, material_change_flag, approval_challenge_hash, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     plan_id,
@@ -670,6 +669,7 @@ class QualityBoardStore:
                     _to_json(plan["risk_register_summary"]),
                     _to_json(plan["resource_requirements"]),
                     plan["execution_frequency"],
+                    int(plan.get("custom_interval_hours", 24)),
                     _to_json(plan["escalation_rules"]),
                     int(plan["max_iterations"]),
                     int(plan["time_limit_seconds"]),
@@ -677,6 +677,7 @@ class QualityBoardStore:
                     float(plan["budget_limit_usd"]),
                     _to_json(plan["stop_conditions"]),
                     1 if plan.get("material_change_flag") else 0,
+                    plan.get("approval_challenge_hash", ""),
                     plan["created_at"],
                 ),
             )
@@ -699,6 +700,14 @@ class QualityBoardStore:
             return None
         return self._decode_plan(row)
 
+    def get_all_action_plans(self, objective_id: str) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM action_plans WHERE objective_id = ? ORDER BY version ASC",
+                (objective_id,),
+            ).fetchall()
+        return [self._decode_plan(r) for r in rows]
+
     def get_plan_by_version(self, objective_id: str, version: int) -> dict[str, Any] | None:
         with self.connect() as conn:
             row = conn.execute(
@@ -710,19 +719,19 @@ class QualityBoardStore:
         return self._decode_plan(row)
 
     def update_plan_status(self, plan_id: str, status: str) -> None:
-        with self.connect() as conn:
+        with self.connect(immediate=True) as conn:
             conn.execute("UPDATE action_plans SET status = ? WHERE id = ?", (status, plan_id))
 
     def record_approval(self, approval: dict[str, Any]) -> str:
         approval_id = approval.get("id") or _new_id("apr")
         _assert_english_text(approval["rationale"], "rationale")
-        with self.connect() as conn:
+        with self.connect(immediate=True) as conn:
             conn.execute(
                 """
                 INSERT INTO approval_records (
                     id, objective_id, plan_id, plan_version, decision, owner_name,
-                    decision_source_language, rationale, amendments_requested_json, decided_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    approval_channel, decision_source_language, rationale, amendments_requested_json, decided_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     approval_id,
@@ -731,6 +740,7 @@ class QualityBoardStore:
                     approval["plan_version"],
                     approval["decision"],
                     approval["owner_name"],
+                    approval.get("approval_channel", "owner_verified"),
                     approval["decision_source_language"],
                     approval["rationale"],
                     _to_json(approval["amendments_requested"]),
@@ -745,6 +755,7 @@ class QualityBoardStore:
                     "plan_id": approval["plan_id"],
                     "plan_version": approval["plan_version"],
                     "decision": approval["decision"],
+                    "approval_channel": approval.get("approval_channel", "owner_verified"),
                     "rationale": approval["rationale"],
                 },
                 conn=conn,
@@ -765,6 +776,7 @@ class QualityBoardStore:
                 "plan_version": r["plan_version"],
                 "decision": r["decision"],
                 "owner_name": r["owner_name"],
+                "approval_channel": r["approval_channel"],
                 "decision_source_language": r["decision_source_language"],
                 "rationale": r["rationale"],
                 "amendments_requested": json.loads(r["amendments_requested_json"]),
@@ -775,7 +787,7 @@ class QualityBoardStore:
 
     def create_cycle(self, cycle: dict[str, Any]) -> str:
         cycle_id = cycle.get("id") or _new_id("cyc")
-        with self.connect() as conn:
+        with self.connect(immediate=True) as conn:
             conn.execute(
                 """
                 INSERT INTO pdca_cycles (
@@ -857,7 +869,7 @@ class QualityBoardStore:
             return
         values.append(cycle_id)
         sql = f"UPDATE pdca_cycles SET {', '.join(assignments)} WHERE id = ?"
-        with self.connect() as conn:
+        with self.connect(immediate=True) as conn:
             conn.execute(sql, values)
 
     def get_cycles(self, objective_id: str, plan_version: int | None = None) -> list[dict[str, Any]]:
@@ -875,7 +887,7 @@ class QualityBoardStore:
         return [self._decode_cycle(r) for r in rows]
 
     def record_kpis(self, entries: list[dict[str, Any]]) -> None:
-        with self.connect() as conn:
+        with self.connect(immediate=True) as conn:
             for item in entries:
                 _assert_english_text(item["kpi_name"], "kpi_name")
                 conn.execute(
@@ -913,7 +925,7 @@ class QualityBoardStore:
         _assert_english_text(risk["title"], "risk_title")
         _assert_english_text(risk["mitigation_plan"], "mitigation_plan")
         now = utc_now_iso()
-        with self.connect() as conn:
+        with self.connect(immediate=True) as conn:
             conn.execute(
                 """
                 INSERT INTO risk_register (
@@ -965,31 +977,94 @@ class QualityBoardStore:
         _assert_english_text(finding["title"], "finding_title")
         _assert_english_text(finding["description"], "finding_description")
         now = utc_now_iso()
-        with self.connect() as conn:
+        with self.connect(immediate=True) as conn:
             conn.execute(
                 """
                 INSERT INTO quality_findings (
-                    id, objective_id, cycle_id, finding_code, severity, title,
+                    id, objective_id, cycle_id, finding_code, kpi_name, severity, title,
                     description, acceptance_criterion_ref, status, evidence_summary,
-                    created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    resolved_cycle_id, resolution_evidence_ref, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     finding_id,
                     finding["objective_id"],
                     finding.get("cycle_id"),
                     finding["finding_code"],
+                    finding.get("kpi_name", ""),
                     finding["severity"],
                     finding["title"],
                     finding["description"],
                     finding["acceptance_criterion_ref"],
                     finding["status"],
                     finding["evidence_summary"],
+                    finding.get("resolved_cycle_id", ""),
+                    finding.get("resolution_evidence_ref", ""),
                     now,
                     now,
                 ),
             )
         return finding_id
+
+    def resolve_open_findings_for_kpi(
+        self,
+        *,
+        objective_id: str,
+        kpi_name: str,
+        resolved_cycle_id: str,
+        evidence_ref: str,
+        evidence_checksum: str,
+    ) -> list[str]:
+        """Mark OPEN quality findings for kpi_name as VERIFIED_RESOLVED only with verified evidence."""
+        now = utc_now_iso()
+        resolved_codes: list[str] = []
+        with self.connect(immediate=True) as conn:
+            rows = conn.execute(
+                """
+                SELECT id, finding_code, kpi_name, description
+                FROM quality_findings
+                WHERE objective_id = ? AND status = 'OPEN'
+                """,
+                (objective_id,),
+            ).fetchall()
+            for r in rows:
+                matches_kpi = (
+                    (r["kpi_name"] and r["kpi_name"] == kpi_name)
+                    or (not r["kpi_name"] and kpi_name in r["description"])
+                )
+                if not matches_kpi:
+                    continue
+                summary = (
+                    f"Verified resolved in cycle {resolved_cycle_id} by evidence {evidence_ref} "
+                    f"(sha256={evidence_checksum[:16]}...)"
+                )
+                conn.execute(
+                    """
+                    UPDATE quality_findings
+                    SET status = 'VERIFIED_RESOLVED',
+                        resolved_cycle_id = ?,
+                        resolution_evidence_ref = ?,
+                        evidence_summary = ?,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (resolved_cycle_id, evidence_ref, summary, now, r["id"]),
+                )
+                resolved_codes.append(r["finding_code"])
+                self.append_audit_event(
+                    objective_id=objective_id,
+                    event_type="QUALITY_FINDING_RESOLVED",
+                    actor="CQO_VERIFIER",
+                    detail={
+                        "finding_id": r["id"],
+                        "finding_code": r["finding_code"],
+                        "kpi_name": kpi_name,
+                        "resolved_cycle_id": resolved_cycle_id,
+                        "evidence_ref": evidence_ref,
+                    },
+                    conn=conn,
+                )
+        return resolved_codes
 
     def get_findings(self, objective_id: str) -> list[dict[str, Any]]:
         with self.connect() as conn:
@@ -1002,7 +1077,7 @@ class QualityBoardStore:
     def add_evidence(self, evidence: dict[str, Any]) -> str:
         evidence_id = evidence.get("id") or _new_id("evd")
         _assert_english_text(evidence["description"], "evidence_description")
-        with self.connect() as conn:
+        with self.connect(immediate=True) as conn:
             conn.execute(
                 """
                 INSERT INTO execution_evidence (
@@ -1083,6 +1158,7 @@ class QualityBoardStore:
             "resources": json.loads(row["resources_json"]),
             "priority": row["priority"],
             "execution_frequency": row["execution_frequency"],
+            "custom_interval_hours": row["custom_interval_hours"],
             "success_criteria": json.loads(row["success_criteria_json"]),
             "source_language": row["source_language"],
             "translation_note": row["translation_note"],
@@ -1092,6 +1168,50 @@ class QualityBoardStore:
             "active_plan_version": row["active_plan_version"],
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
+        }
+
+    @staticmethod
+    def _decode_assessment(r: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": r["id"],
+            "objective_id": r["objective_id"],
+            "cycle_version": r["cycle_version"],
+            "role": r["role"],
+            "execution_mode": r["execution_mode"],
+            "limitation_disclosed": bool(r["limitation_disclosed"]),
+            "limitation_note": r["limitation_note"],
+            "summary": r["summary"],
+            "findings": json.loads(r["findings_json"]),
+            "recommendations": json.loads(r["recommendations_json"]),
+            "challenges": json.loads(r["challenges_json"]),
+            "assumptions": json.loads(r["assumptions_json"]),
+            "uncertainties": json.loads(r["uncertainties_json"]),
+            "alternatives": json.loads(r["alternatives_json"]),
+            "measurable_outcomes": json.loads(r["measurable_outcomes_json"]),
+            "objection_logged": bool(r["objection_logged"]),
+            "objection_detail": r["objection_detail"],
+            "confidence": r["confidence"],
+            "created_at": r["created_at"],
+        }
+
+    @staticmethod
+    def _decode_meeting(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "objective_id": row["objective_id"],
+            "cycle_version": row["cycle_version"],
+            "agenda": json.loads(row["agenda_json"]),
+            "executive_positions": json.loads(row["executive_positions_json"]),
+            "discussion_points": json.loads(row["discussion_points_json"]),
+            "challenges_and_objections": json.loads(row["challenges_and_objections_json"]),
+            "alternative_solutions": json.loads(row["alternative_solutions_json"]),
+            "risk_analysis_summary": row["risk_analysis_summary"],
+            "final_recommendations": json.loads(row["final_recommendations_json"]),
+            "dissenting_opinions": json.loads(row["dissenting_opinions_json"]),
+            "assigned_responsibilities": json.loads(row["assigned_responsibilities_json"]),
+            "resolutions": json.loads(row["resolutions_json"]),
+            "minutes_summary": row["minutes_summary"],
+            "held_at": row["held_at"],
         }
 
     @staticmethod
@@ -1111,6 +1231,7 @@ class QualityBoardStore:
             "risk_register_summary": json.loads(row["risk_register_summary_json"]),
             "resource_requirements": json.loads(row["resource_requirements_json"]),
             "execution_frequency": row["execution_frequency"],
+            "custom_interval_hours": row["custom_interval_hours"],
             "escalation_rules": json.loads(row["escalation_rules_json"]),
             "max_iterations": row["max_iterations"],
             "time_limit_seconds": row["time_limit_seconds"],
@@ -1118,6 +1239,7 @@ class QualityBoardStore:
             "budget_limit_usd": row["budget_limit_usd"],
             "stop_conditions": json.loads(row["stop_conditions_json"]),
             "material_change_flag": bool(row["material_change_flag"]),
+            "approval_challenge_hash": row["approval_challenge_hash"],
             "created_at": row["created_at"],
         }
 

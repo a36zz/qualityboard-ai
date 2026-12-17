@@ -27,7 +27,9 @@ def run_demo(workspace_dir: Path | None = None) -> dict[str, Any]:
         shutil.rmtree(ws)
     ws.mkdir(parents=True, exist_ok=True)
 
-    dataset_file = DEMO_DIR / "sample_dataset.json"
+    src_dataset = DEMO_DIR / "sample_dataset.json"
+    dataset_file = ws / "sample_dataset.json"
+    shutil.copy2(src_dataset, dataset_file)
     dataset = json.loads(dataset_file.read_text(encoding="utf-8"))
     dataset_sha = sha256_file(dataset_file)
 
@@ -56,7 +58,7 @@ def run_demo(workspace_dir: Path | None = None) -> dict[str, Any]:
             "duplicate_id_count == 0",
             "domain_validity_pct == 100.0",
         ],
-        dry_run=True,
+        dry_run=False,
     )
 
     engine.run_simulated_executive_panel(obj_id, cycle_version=1, execution_mode="simulated_independent")
@@ -105,7 +107,7 @@ def run_demo(workspace_dir: Path | None = None) -> dict[str, Any]:
                 {
                     "evidence_type": "batch_audit",
                     "description": f"Synthetic batch {iteration} schema & integrity audit",
-                    "artifact_path": "examples/02_data_quality_monitoring/sample_dataset.json",
+                    "artifact_path": "sample_dataset.json",
                     "checksum_sha256": dataset_sha,
                     "verified": True,
                 }

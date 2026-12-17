@@ -42,7 +42,8 @@ jobs:
       - name: Verify installer deployment for Antigravity, Codex, and Claude Code
         run: |
           mkdir -p /tmp/qb_ci_ws
-          python installers/install.py --platform all --scope project --target /tmp/qb_ci_ws --mode copy --verify --json
+          python installers/install.py --platform all --scope project --target /tmp/qb_ci_ws --mode copy --install-hooks --verify --json
+          python installers/install.py --platform all --scope project --target /tmp/qb_ci_ws --verify-only --json
           python skills/qualityboard-ai/scripts/validate_skill.py /tmp/qb_ci_ws/.agents/skills/qualityboard-ai
           python skills/qualityboard-ai/scripts/validate_skill.py /tmp/qb_ci_ws/.claude/skills/qualityboard-ai
 

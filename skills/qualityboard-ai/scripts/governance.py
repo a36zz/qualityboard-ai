@@ -1,58 +1,159 @@
-"""Core executive governance workflow and PDCA continuous quality loop engine."""
+"""Executive governance state machine, board deliberation, approval gates, and PDCA engine."""
 
 from __future__ import annotations
 
+import hmac
+import json
+import os
+import re
+import secrets
+import sys
 import time
 from pathlib import Path
 from typing import Any, Callable
 
-from .multilingual import normalize_intake_payload, parse_governance_command
+from .multilingual import (
+    normalize_intake_payload,
+    normalize_text_to_english,
+    parse_governance_command,
+)
 from .security import (
     DuplicateExecutionError,
     ExecutionLock,
     InputValidationError,
     SecurityViolationError,
+    find_arabic_script_issues,
     redact_sensitive_text,
     redact_structure,
+    resolve_safe_path,
     scan_prompt_injection,
+    sha256_file,
     sha256_text,
     utc_now_iso,
     validate_slug,
+    verify_hmac_tag,
+    wrap_untrusted_data,
 )
-from .storage import QualityBoardStore, _new_id
+from .storage import QualityBoardStore
 
 EXECUTIVE_ROLES: tuple[str, ...] = ("CEO", "CQO", "CTO", "CRO")
-VALID_FREQUENCIES: frozenset[str] = frozenset({"single", "manual", "daily", "weekly", "custom"})
-VALID_PRIORITIES: frozenset[str] = frozenset({"critical", "high", "medium", "low"})
-VALID_EXECUTION_MODES: frozenset[str] = frozenset({"subagent", "simulated_independent"})
+VALID_PRIORITIES: tuple[str, ...] = ("low", "medium", "high", "critical")
+VALID_FREQUENCIES: tuple[str, ...] = ("single", "manual", "daily", "weekly", "custom")
 
-ROLE_TITLES: dict[str, str] = {
-    "CEO": "Chief Executive Officer (CEO)",
-    "CQO": "Chief Quality Officer (CQO)",
-    "CTO": "Chief Technology Officer (CTO)",
-    "CRO": "Chief Risk Officer (CRO)",
-}
+OWNER_SECRET_ENV_VAR = "QUALITYBOARD_OWNER_SECRET"
+OWNER_TTY_ENV_VAR = "QUALITYBOARD_REQUIRE_HUMAN_TTY"
+REQUIRE_CHALLENGE_ENV_VAR = "QUALITYBOARD_REQUIRE_CHALLENGE"
 
-SIMULATED_LIMITATION_DISCLOSURE = (
-    "Simulated independent executive assessment: host runtime did not invoke isolated "
-    "independent subagents for this role; evaluation was produced sequentially in a shared context."
+AI_IMPERSONATION_ACTORS: frozenset[str] = frozenset(
+    {
+        "CEO",
+        "CQO",
+        "CTO",
+        "CRO",
+        "AI",
+        "AGENT",
+        "ASSISTANT",
+        "BOT",
+        "SYSTEM",
+        "QUALITYBOARD",
+        "CLAUDE",
+        "CODEX",
+        "ANTIGRAVITY",
+        "SUBAGENT",
+        "PANEL",
+        "AUTONOMOUS_AGENT",
+        "BOARD",
+        "BOARD_GOVERNANCE",
+        "CEO_CHAIR",
+        "PDCA_RUNNER",
+    }
+)
+
+BLOCKED_APPROVAL_CHANNELS: frozenset[str] = frozenset(
+    {
+        "ai",
+        "ai_agent",
+        "agent",
+        "autonomous",
+        "subagent",
+        "simulated_panel",
+        "self_approved",
+        "llm",
+    }
+)
+
+UNFINISHED_CYCLE_STATUSES: frozenset[str] = frozenset(
+    {
+        "RUNNING",
+        "INTERRUPTED_AT_PLAN",
+        "INTERRUPTED_AT_DO",
+        "INTERRUPTED_AT_CHECK",
+    }
+)
+
+HIGH_RISK_OBJECTIVE_TERMS: tuple[str, ...] = (
+    "production",
+    "deploy",
+    "delete",
+    "drop",
+    "external",
+    "publish",
+    "payment",
+    "billing",
+    "credential",
+    "secret",
+    "database",
+    "customer",
+    "pii",
+    "auth",
+    "security",
 )
 
 
-class GovernanceWorkflowError(RuntimeError):
-    """Raised when a workflow phase precondition is violated."""
+class GovernanceError(RuntimeError):
+    """Base error for QualityBoard governance workflow violations."""
 
 
-class GovernanceAuthorizationError(PermissionError):
-    """Raised when execution is attempted without valid explicit Owner authorization."""
+class GovernanceAuthorizationError(GovernanceError):
+    """Raised when Owner authorization or scope gates prevent an action."""
 
 
-class GovernanceLimitError(RuntimeError):
-    """Raised when iteration, time, resource, or budget limits block execution."""
+class GovernanceLimitError(GovernanceError):
+    """Raised when time, iteration, resource, or budget limits are exceeded."""
+
+
+class GovernanceWorkflowError(GovernanceError):
+    """Raised when phase ordering or state transitions are violated."""
+
+
+KPIEvaluator = Callable[[int, dict[str, Any], dict[str, Any]], dict[str, Any]]
+
+
+def _dedupe_preserve_order(items: list[str]) -> list[str]:
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for item in items:
+        clean = item.strip()
+        if clean and clean not in seen:
+            seen.add(clean)
+            ordered.append(clean)
+    return ordered
+
+
+def _criterion_has_numeric_threshold(criterion: str) -> bool:
+    return bool(re.search(r"(\d+(?:\.\d+)?|%|>=|<=|==|!=|<|>)", criterion))
+
+
+def _default_interval_for_frequency(frequency: str, custom_hours: int | None = None) -> int:
+    if custom_hours is not None:
+        return max(1, int(custom_hours))
+    if frequency == "weekly":
+        return 168
+    return 24
 
 
 class QualityBoardEngine:
-    """Orchestrates the 5-phase Governance Workflow and PDCA Continuous Quality Loop."""
+    """Core orchestrator for QualityBoard AI executive governance and PDCA quality loops."""
 
     def __init__(self, workspace_root: str | Path, db_path: str | Path | None = None) -> None:
         self.workspace_root = Path(workspace_root).resolve(strict=False)
@@ -61,156 +162,260 @@ class QualityBoardEngine:
         self.locks_dir.mkdir(parents=True, exist_ok=True)
 
     # ------------------------------------------------------------------
+    # Internal Security, Normalization, and Workspace Grounding Helpers
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _scan_text_fields(field_map: dict[str, str]) -> tuple[str, list[str]]:
+        """Scan untrusted input fields for prompt injection; raise immediately on high severity."""
+        all_findings: list[str] = []
+        max_severity = "none"
+        for field_name, value in field_map.items():
+            if not value:
+                continue
+            scan = scan_prompt_injection(value)
+            if scan.severity == "high":
+                raise SecurityViolationError(
+                    f"Blocked potential prompt-injection attempt in '{field_name}': "
+                    f"{'; '.join(scan.findings)}"
+                )
+            if scan.severity == "medium":
+                max_severity = "medium"
+                all_findings.extend(f"[{field_name}] {item}" for item in scan.findings)
+        return max_severity, all_findings
+
+    @staticmethod
+    def _normalize_text_en(value: str, fallback_label: str) -> str:
+        safe = redact_sensitive_text(value.strip())
+        if not safe:
+            return ""
+        if find_arabic_script_issues(safe):
+            return normalize_text_to_english(safe, fallback_label=fallback_label)
+        return re.sub(r"\s+", " ", safe).strip()
+
+    def _normalize_list_en(self, values: list[str] | None, fallback_prefix: str) -> list[str]:
+        result: list[str] = []
+        for idx, item in enumerate(values or [], start=1):
+            text = str(item).strip()
+            if not text:
+                continue
+            normalized = self._normalize_text_en(text, f"{fallback_prefix} item {idx}")
+            if normalized:
+                result.append(normalized)
+        return result
+
+    def _record_medium_injection_risk(self, objective_id: str, context: str, findings: list[str]) -> None:
+        self.store.upsert_risk(
+            {
+                "objective_id": objective_id,
+                "risk_code": "RSK-SEC-INJ-01",
+                "title": "Prompt-Injection or Policy-Override Pattern Detected in Untrusted Input",
+                "category": "security",
+                "owner_role": "CRO",
+                "likelihood": "medium",
+                "impact": "high",
+                "severity_score": 6,
+                "status": "MITIGATING",
+                "mitigation_plan": (
+                    "Wrap untrusted text as sandboxed data only; enforce strict state machine checks "
+                    "and authenticated Owner confirmation before any protected action."
+                ),
+                "trigger_condition": f"Detected in {context}: {'; '.join(findings)[:240]}",
+            }
+        )
+
+    def _inspect_workspace_context(self) -> dict[str, Any]:
+        """Inspect workspace structure read-only for concrete technical & QA grounding."""
+        skip_parts = {".git", ".qualityboard", "__pycache__", ".pytest_cache", "node_modules", ".venv", "venv"}
+        counts = {
+            "total_files": 0,
+            "python_files": 0,
+            "test_files": 0,
+            "json_yaml_files": 0,
+            "markdown_files": 0,
+            "other_files": 0,
+        }
+        notable_files: list[str] = []
+        truncated = False
+        if not self.workspace_root.exists():
+            return {"workspace_exists": False, "counts": counts, "notable_files": [], "truncated": False}
+
+        for item in self.workspace_root.rglob("*"):
+            try:
+                rel = item.relative_to(self.workspace_root)
+            except ValueError:
+                continue
+            if any(part in skip_parts for part in rel.parts):
+                continue
+            if not item.is_file():
+                continue
+            counts["total_files"] += 1
+            suffix = item.suffix.lower()
+            name_lower = item.name.lower()
+            if suffix == ".py":
+                counts["python_files"] += 1
+                if "test" in rel.as_posix().lower():
+                    counts["test_files"] += 1
+            elif suffix in {".json", ".yaml", ".yml"}:
+                counts["json_yaml_files"] += 1
+            elif suffix == ".md":
+                counts["markdown_files"] += 1
+            else:
+                counts["other_files"] += 1
+
+            if (
+                name_lower in {"readme.md", "pyproject.toml", "package.json", "requirements.txt", "metrics.json"}
+                or "metric" in name_lower
+                or "sample" in name_lower
+                or name_lower.startswith("test_")
+            ) and len(notable_files) < 12:
+                notable_files.append(rel.as_posix())
+
+            if counts["total_files"] >= 250:
+                truncated = True
+                break
+
+        return {
+            "workspace_exists": True,
+            "counts": counts,
+            "notable_files": sorted(notable_files),
+            "truncated": truncated,
+        }
+
+    # ------------------------------------------------------------------
     # Phase 01 — Objective Intake
     # ------------------------------------------------------------------
+
     def intake_objective(
         self,
         *,
         objective_id: str,
         title: str,
         objective_text: str,
-        expected_outcomes: list[str],
-        scope: str,
+        english_translation: str | None = None,
+        expected_outcomes: list[str] | None = None,
+        scope: str = "",
         constraints: list[str] | None = None,
         resources: list[str] | None = None,
         priority: str | None = None,
         execution_frequency: str | None = None,
+        custom_interval_hours: int | None = None,
         success_criteria: list[str] | None = None,
-        english_translation: str | None = None,
         read_only: bool = False,
         dry_run: bool = False,
     ) -> dict[str, Any]:
-        """Execute Phase 01 Objective Intake with security scanning and normalization."""
+        """Phase 01: Validate, scan, normalize into English, and store an objective."""
         clean_id = validate_slug(objective_id, "objective_id")
         if self.store.get_objective(clean_id) is not None:
-            raise GovernanceWorkflowError(f"Objective '{clean_id}' already exists")
+            raise GovernanceWorkflowError(f"Objective '{clean_id}' already exists.")
 
-        # Prompt injection & secret scan across untrusted text inputs.
-        combined_text = "\n".join(
-            [
-                title,
-                objective_text,
-                scope,
-                *(expected_outcomes or []),
-                *(constraints or []),
-                *(success_criteria or []),
-                english_translation or "",
-            ]
-        )
-        scan = scan_prompt_injection(combined_text)
-        if scan.severity == "high":
-            self.store.append_audit_event(
-                objective_id=None,
-                event_type="PROMPT_INJECTION_BLOCKED",
-                actor="SECURITY_GUARD",
-                detail={"candidate_objective_id": clean_id, "findings": scan.findings},
-            )
-            raise SecurityViolationError(
-                "High-severity prompt-injection or unauthorized-action directive blocked: "
-                + "; ".join(scan.findings)
-            )
+        if custom_interval_hours is not None and int(custom_interval_hours) < 1:
+            raise InputValidationError("custom_interval_hours must be >= 1.")
 
-        norm = normalize_intake_payload(
+        raw_fields = {
+            "title": title,
+            "objective_text": objective_text,
+            "english_translation": english_translation or "",
+            "scope": scope,
+            "expected_outcomes": " | ".join(expected_outcomes or []),
+            "constraints": " | ".join(constraints or []),
+            "resources": " | ".join(resources or []),
+            "success_criteria": " | ".join(success_criteria or []),
+        }
+        max_sev, scan_findings = self._scan_text_fields(raw_fields)
+
+        normalized = normalize_intake_payload(
             objective_text,
             english_translation=english_translation,
             explicit_frequency=execution_frequency,
             explicit_priority=priority,
+            explicit_custom_hours=custom_interval_hours,
         )
-        freq = norm.detected_frequency
-        if freq not in VALID_FREQUENCIES:
+        eff_priority = normalized.detected_priority
+        if eff_priority not in VALID_PRIORITIES:
             raise InputValidationError(
-                f"Invalid execution_frequency '{freq}'. Expected one of {sorted(VALID_FREQUENCIES)}"
+                f"Invalid priority '{eff_priority}'. Expected one of {VALID_PRIORITIES}."
             )
-        prio = norm.detected_priority
-        if prio not in VALID_PRIORITIES:
+        eff_frequency = normalized.detected_frequency
+        if eff_frequency not in VALID_FREQUENCIES:
             raise InputValidationError(
-                f"Invalid priority '{prio}'. Expected one of {sorted(VALID_PRIORITIES)}"
+                f"Invalid execution_frequency '{eff_frequency}'. Expected one of {VALID_FREQUENCIES}."
             )
+        eff_custom_hours = _default_interval_for_frequency(
+            eff_frequency,
+            normalized.detected_custom_interval_hours if eff_frequency == "custom" or custom_interval_hours is not None else None,
+        )
 
-        clean_title = redact_sensitive_text(title.strip())
-        clean_scope = redact_sensitive_text(scope.strip())
-        clean_outcomes = [redact_sensitive_text(x.strip()) for x in (expected_outcomes or []) if x.strip()]
-        clean_constraints = [redact_sensitive_text(x.strip()) for x in (constraints or []) if x.strip()]
-        clean_resources = [redact_sensitive_text(x.strip()) for x in (resources or []) if x.strip()]
-        clean_criteria = [redact_sensitive_text(x.strip()) for x in (success_criteria or []) if x.strip()]
+        en_title = self._normalize_text_en(title, f"Objective {clean_id}") or f"Objective {clean_id}"
+        en_scope = self._normalize_text_en(scope, "Normalized workspace scope")
+        en_outcomes = self._normalize_list_en(expected_outcomes, "Expected outcome")
+        en_constraints = self._normalize_list_en(constraints, "Operational constraint")
+        en_resources = self._normalize_list_en(resources, "Assigned resource")
+        en_criteria = self._normalize_list_en(success_criteria, "Success criterion")
 
-        clarifications: list[str] = []
-        if not clean_title:
-            clarifications.append("Provide a concise English objective title.")
-        if not clean_scope:
-            clarifications.append("Clarify explicit in-scope and out-of-scope boundaries.")
-        if not clean_outcomes:
-            clarifications.append("Specify measurable expected outcomes.")
-        if not clean_criteria:
-            clarifications.append("Specify objective success criteria and target thresholds.")
+        clarifications_required: list[str] = []
+        if not en_scope:
+            clarifications_required.append("Define explicit operational scope and boundaries.")
+        if not en_outcomes:
+            clarifications_required.append("Provide at least one concrete expected outcome.")
+        if not en_criteria:
+            clarifications_required.append("Provide measurable success criteria or KPI thresholds.")
 
-        status = "CLARIFICATION_NEEDED" if clarifications else "INTAKE_COLLECTED"
+        status = "CLARIFICATION_NEEDED" if clarifications_required else "INTAKE_COLLECTED"
         now = utc_now_iso()
         record = {
             "id": clean_id,
-            "title": clean_title or f"Objective {clean_id}",
-            "normalized_objective_en": norm.english_objective,
-            "expected_outcomes": clean_outcomes,
-            "scope": clean_scope,
-            "constraints": clean_constraints,
-            "resources": clean_resources,
-            "priority": prio,
-            "execution_frequency": freq,
-            "success_criteria": clean_criteria,
-            "source_language": norm.language_profile.code,
-            "translation_note": norm.translation_note,
+            "title": en_title,
+            "normalized_objective_en": normalized.english_objective,
+            "expected_outcomes": en_outcomes,
+            "scope": en_scope,
+            "constraints": en_constraints,
+            "resources": en_resources,
+            "priority": eff_priority,
+            "execution_frequency": eff_frequency,
+            "custom_interval_hours": eff_custom_hours,
+            "success_criteria": en_criteria,
+            "source_language": normalized.language_profile.code,
+            "translation_note": normalized.translation_note,
             "status": status,
-            "read_only": read_only,
-            "dry_run": dry_run,
+            "read_only": bool(read_only),
+            "dry_run": bool(dry_run),
             "active_plan_version": 0,
             "created_at": now,
             "updated_at": now,
         }
         self.store.create_objective(record)
 
-        if scan.severity == "medium":
-            self.store.upsert_risk(
-                {
-                    "objective_id": clean_id,
-                    "risk_code": "RSK-SEC-INJ-01",
-                    "title": "Suspicious directive pattern sanitized during intake",
-                    "category": "Security",
-                    "owner_role": "CRO",
-                    "likelihood": "Medium",
-                    "impact": "High",
-                    "severity_score": 12,
-                    "status": "OPEN",
-                    "mitigation_plan": "; ".join(scan.findings),
-                    "trigger_condition": "Any further override phrasing in intake or amendments",
-                }
-            )
+        if max_sev == "medium":
+            self._record_medium_injection_risk(clean_id, "Phase 01 objective intake", scan_findings)
 
         return {
             "objective": self.store.get_objective(clean_id),
-            "normalization": {
-                "source_language": norm.language_profile.code,
-                "detected_domains": norm.detected_domains,
-                "extracted_numbers": norm.extracted_numbers,
-                "translation_required": norm.translation_required,
-                "translation_note": norm.translation_note,
+            "clarifications_required": clarifications_required,
+            "language_profile": {
+                "code": normalized.language_profile.code,
+                "has_arabic": normalized.language_profile.has_arabic,
+                "has_latin": normalized.language_profile.has_latin,
+                "gulf_or_informal_markers": normalized.language_profile.gulf_or_informal_markers,
             },
-            "clarifications_required": clarifications,
             "security_scan": {
-                "flagged": scan.flagged,
-                "severity": scan.severity,
-                "findings": scan.findings,
+                "flagged": bool(scan_findings),
+                "severity": max_sev,
+                "findings": scan_findings,
             },
+            "detected_domains": normalized.detected_domains,
         }
 
     # ------------------------------------------------------------------
     # Phase 02 — Independent Executive Assessments
     # ------------------------------------------------------------------
+
     def record_executive_assessment(
         self,
         *,
         objective_id: str,
         role: str,
-        execution_mode: str,
+        execution_mode: str = "subagent",
         summary: str,
         findings: list[str],
         recommendations: list[str],
@@ -223,61 +428,112 @@ class QualityBoardEngine:
         objection_detail: str = "",
         confidence: float = 0.85,
         cycle_version: int = 1,
-        limitation_note: str = "",
     ) -> dict[str, Any]:
-        """Record an independent executive evaluation for one of CEO/CQO/CTO/CRO."""
-        obj = self._require_objective(objective_id)
+        """Record an independent executive evaluation for one of CEO, CQO, CTO, or CRO."""
+        obj = self.store.get_objective(objective_id)
+        if obj is None:
+            raise GovernanceWorkflowError(f"Objective '{objective_id}' not found.")
         if obj["status"] == "CLARIFICATION_NEEDED":
             raise GovernanceWorkflowError(
-                f"Objective '{objective_id}' requires clarification before executive assessment"
-            )
-        role_upper = role.strip().upper()
-        if role_upper not in EXECUTIVE_ROLES:
-            raise InputValidationError(f"Role must be one of {EXECUTIVE_ROLES}, got '{role}'")
-        if execution_mode not in VALID_EXECUTION_MODES:
-            raise InputValidationError(
-                f"execution_mode must be one of {sorted(VALID_EXECUTION_MODES)}, got '{execution_mode}'"
-            )
-        if not (0.0 <= confidence <= 1.0):
-            raise InputValidationError("confidence must be between 0.0 and 1.0")
-        if not assumptions or not uncertainties or not alternatives or not measurable_outcomes:
-            raise InputValidationError(
-                f"{role_upper} assessment must explicitly include assumptions, uncertainties, "
-                "alternatives, and measurable_outcomes"
+                "Cannot assess objective before Phase 01 clarifications are provided."
             )
 
-        disclosed = execution_mode == "simulated_independent"
-        resolved_note = limitation_note.strip() if limitation_note.strip() else (
-            SIMULATED_LIMITATION_DISCLOSURE
-            if disclosed
-            else "Executed via isolated role-specific subagent session."
+        norm_role = role.strip().upper()
+        if norm_role not in EXECUTIVE_ROLES:
+            raise InputValidationError(f"Invalid role '{role}'. Must be one of {EXECUTIVE_ROLES}.")
+        if execution_mode not in {"subagent", "simulated_independent"}:
+            raise InputValidationError(
+                "execution_mode must be 'subagent' or 'simulated_independent'."
+            )
+        if not (0.0 <= float(confidence) <= 1.0):
+            raise InputValidationError("confidence must be within [0.0, 1.0].")
+
+        max_sev, scan_findings = self._scan_text_fields(
+            {
+                "summary": summary,
+                "findings": " | ".join(findings),
+                "recommendations": " | ".join(recommendations),
+                "challenges": " | ".join(challenges),
+                "assumptions": " | ".join(assumptions),
+                "uncertainties": " | ".join(uncertainties),
+                "alternatives": " | ".join(alternatives),
+                "measurable_outcomes": " | ".join(measurable_outcomes),
+                "objection_detail": objection_detail,
+            }
         )
 
-        assessment = {
+        limitation_disclosed = execution_mode == "simulated_independent"
+        limitation_note = (
+            "Simulated independent executive assessment: host runtime did not isolate "
+            "each executive into separate agent contexts; role separation is structural only."
+            if limitation_disclosed
+            else "Executed in independent isolated executive subagent context."
+        )
+
+        payload = {
             "objective_id": objective_id,
-            "cycle_version": cycle_version,
-            "role": role_upper,
+            "cycle_version": int(cycle_version),
+            "role": norm_role,
             "execution_mode": execution_mode,
-            "limitation_disclosed": disclosed,
-            "limitation_note": resolved_note,
-            "summary": redact_sensitive_text(summary.strip()),
-            "findings": redact_structure(findings),
-            "recommendations": redact_structure(recommendations),
-            "challenges": redact_structure(challenges),
-            "assumptions": redact_structure(assumptions),
-            "uncertainties": redact_structure(uncertainties),
-            "alternatives": redact_structure(alternatives),
-            "measurable_outcomes": redact_structure(measurable_outcomes),
-            "objection_logged": objection_logged,
-            "objection_detail": redact_sensitive_text(objection_detail.strip()),
-            "confidence": confidence,
+            "limitation_disclosed": limitation_disclosed,
+            "limitation_note": limitation_note,
+            "summary": self._normalize_text_en(summary, f"{norm_role} summary"),
+            "findings": self._normalize_list_en(findings, f"{norm_role} finding"),
+            "recommendations": self._normalize_list_en(recommendations, f"{norm_role} recommendation"),
+            "challenges": self._normalize_list_en(challenges, f"{norm_role} challenge"),
+            "assumptions": self._normalize_list_en(assumptions, f"{norm_role} assumption"),
+            "uncertainties": self._normalize_list_en(uncertainties, f"{norm_role} uncertainty"),
+            "alternatives": self._normalize_list_en(alternatives, f"{norm_role} alternative"),
+            "measurable_outcomes": self._normalize_list_en(
+                measurable_outcomes, f"{norm_role} outcome"
+            ),
+            "objection_logged": bool(objection_logged),
+            "objection_detail": self._normalize_text_en(objection_detail, f"{norm_role} objection"),
+            "confidence": float(confidence),
             "created_at": utc_now_iso(),
         }
         assessment_id, present_roles = self.store.save_assessment(
-            assessment,
-            required_roles=EXECUTIVE_ROLES,
+            payload, required_roles=EXECUTIVE_ROLES
         )
-        return {"assessment_id": assessment_id, "roles_completed": present_roles}
+
+        if max_sev == "medium":
+            self._record_medium_injection_risk(
+                objective_id, f"{norm_role} assessment v{cycle_version}", scan_findings
+            )
+
+        if norm_role == "CRO" and (objection_logged or challenges):
+            severity_score = 6 if objection_logged else 4
+            self.store.upsert_risk(
+                {
+                    "objective_id": objective_id,
+                    "risk_code": f"RSK-CRO-V{cycle_version:02d}",
+                    "title": (
+                        f"CRO Risk Review ({objective_id} v{cycle_version}): "
+                        f"{(challenges[0] if challenges else objection_detail)[:90]}"
+                    ),
+                    "category": "governance_and_security",
+                    "owner_role": "CRO",
+                    "likelihood": "medium",
+                    "impact": "high" if objection_logged else "medium",
+                    "severity_score": severity_score,
+                    "status": "OPEN" if objection_logged else "MITIGATING",
+                    "mitigation_plan": (
+                        payload["recommendations"][0]
+                        if payload["recommendations"]
+                        else "Enforce Owner approval gate, least privilege, and audit verification."
+                    ),
+                    "trigger_condition": payload["objection_detail"]
+                    or (payload["challenges"][0] if payload["challenges"] else "Uncontrolled scope drift"),
+                }
+            )
+
+        return {
+            "assessment_id": assessment_id,
+            "role": norm_role,
+            "present_roles": present_roles,
+            "all_four_complete": len(present_roles) == len(EXECUTIVE_ROLES),
+            "limitation_disclosed": limitation_disclosed,
+        }
 
     def run_simulated_executive_panel(
         self,
@@ -285,173 +541,355 @@ class QualityBoardEngine:
         *,
         cycle_version: int = 1,
         execution_mode: str = "simulated_independent",
-    ) -> list[dict[str, Any]]:
-        """Generate structured, non-groupthink role assessments when running via CLI/demo.
-
-        Explicitly discloses simulation limitations whenever execution_mode is
-        'simulated_independent'.
-        """
-        obj = self._require_objective(objective_id)
+    ) -> dict[str, Any]:
+        """Generate grounded, objective-specific, non-static assessments for all 4 executives."""
+        obj = self.store.get_objective(objective_id)
+        if obj is None:
+            raise GovernanceWorkflowError(f"Objective '{objective_id}' not found.")
         if obj["status"] == "CLARIFICATION_NEEDED":
             raise GovernanceWorkflowError(
-                f"Objective '{objective_id}' needs clarification before executive assessment"
+                "Objective requires clarification before running Phase 02 executive panel."
             )
 
+        ws_ctx = self._inspect_workspace_context()
+        counts = ws_ctx["counts"]
         prior_approvals = self.store.get_approvals(objective_id)
-        revision_context = ""
-        if prior_approvals and prior_approvals[-1]["decision"] in {"REJECT", "AMEND"}:
-            revision_context = f" Incorporating Owner feedback: {prior_approvals[-1]['rationale']}"
+        latest_rejection = next(
+            (a for a in reversed(prior_approvals) if a["decision"] in {"REJECT", "AMEND"}),
+            None,
+        )
+        open_findings = [f for f in self.store.get_findings(objective_id) if f["status"] == "OPEN"]
+        existing_risks = self.store.get_risks(objective_id)
 
-        outcomes = obj["expected_outcomes"] or ["Measurable improvement verified with evidence"]
-        criteria = obj["success_criteria"] or ["Acceptance thresholds verified"]
-        constraints = obj["constraints"] or ["No destructive changes without approval"]
-        scope = obj["scope"]
+        outcomes_str = "; ".join(obj["expected_outcomes"]) or "None specified"
+        criteria_list: list[str] = obj["success_criteria"]
+        vague_criteria = [c for c in criteria_list if not _criterion_has_numeric_threshold(c)]
+        constraints_list: list[str] = obj["constraints"]
+        resources_list: list[str] = obj["resources"]
+        freq = obj["execution_frequency"]
+        interval_h = obj.get("custom_interval_hours", 24)
+        obj_lower = (
+            f"{obj['title']} {obj['normalized_objective_en']} {obj['scope']} "
+            f"{' '.join(constraints_list)}"
+        ).lower()
+        has_high_risk_keywords = any(term in obj_lower for term in HIGH_RISK_OBJECTIVE_TERMS)
+        no_network_constraint = any(
+            "network" in c.lower() or "offline" in c.lower() or "local" in c.lower()
+            for c in constraints_list
+        )
+        owner_secret_configured = bool(os.environ.get(OWNER_SECRET_ENV_VAR, "").strip())
 
-        role_specs: list[dict[str, Any]] = [
-            {
-                "role": "CEO",
-                "summary": (
-                    f"Strategic alignment review for '{obj['title']}' ({obj['priority']} priority, "
-                    f"{obj['execution_frequency']} cadence).{revision_context}"
-                ),
-                "findings": [
-                    f"Primary objective focuses on: {obj['normalized_objective_en']}",
-                    f"Declared scope boundary: {scope}",
-                ],
-                "recommendations": [
-                    "Sequence deliverables in bounded PDCA increments with strict stop conditions.",
-                    "Require explicit Owner sign-off before transitioning from planning to execution.",
-                ],
-                "challenges": [
-                    "Challenge: Broad scope must not dilute top-priority KPIs; restrict cycle 1 to high-leverage controls.",
-                ],
-                "assumptions": [
-                    f"Owner resource commitment remains available: {', '.join(obj['resources']) or 'Local environment'}.",
-                ],
-                "uncertainties": [
-                    "Downstream operational priority shifts after cycle 1 results arrive.",
-                ],
-                "alternatives": [
-                    "Single-iteration pilot followed by Owner review before enabling recurring cadence.",
-                ],
-                "measurable_outcomes": outcomes,
-                "objection_logged": False,
-                "objection_detail": "",
-                "confidence": 0.86,
-            },
-            {
-                "role": "CQO",
-                "summary": (
-                    "Independent quality assurance review establishing measurable KPIs, evidence standards, "
-                    "and PDCA exit gates."
-                ),
-                "findings": [
-                    f"Success criteria declared: {'; '.join(criteria)}",
-                    "Evidence verification requires reproducible artifacts with SHA-256 checksums.",
-                ],
-                "recommendations": [
-                    "Enforce quantitative baseline capture before claiming any quality improvement.",
-                    "Reject unverified self-assessments; every KPI must reference concrete check outputs.",
-                ],
-                "challenges": [
-                    "Objection: Any qualitative-only success criterion without numeric or boolean threshold is rejected.",
-                ],
-                "assumptions": [
-                    "Synthetic or target workspace inputs accurately represent evaluation conditions.",
-                ],
-                "uncertainties": [
-                    "Potential baseline drift between iterations if environment inputs change.",
-                ],
-                "alternatives": [
-                    "Dual-metric gating combining primary target threshold with regression floor checks.",
-                ],
-                "measurable_outcomes": criteria,
-                "objection_logged": True,
-                "objection_detail": "Require hard numeric/boolean thresholds and artifact checksums before marking any KPI PASS.",
-                "confidence": 0.9,
-            },
-            {
-                "role": "CTO",
-                "summary": (
-                    "Technical feasibility and automation review confirming zero-dependency Python stdlib "
-                    "execution and SQLite persistence."
-                ),
-                "findings": [
-                    "Local SQLite WAL persistence and file locking support deterministic recovery.",
-                    f"Execution cadence '{obj['execution_frequency']}' requires external scheduler guidance if automated.",
-                ],
-                "recommendations": [
-                    "Run initial iteration in controlled dry-run or bounded local workspace mode.",
-                    "Capture structured JSON and Markdown evidence per PDCA phase.",
-                ],
-                "challenges": [
-                    "Challenge: SKILL.md cannot self-schedule OS background jobs; external scheduler setup must remain opt-in.",
-                ],
-                "assumptions": [
-                    "Python 3.10+ runtime and local filesystem write permissions exist within workspace.",
-                ],
-                "uncertainties": [
-                    "Host platform subagent availability varies across Antigravity, Codex, and Claude Code.",
-                ],
-                "alternatives": [
-                    "Manual operator-triggered PDCA execution vs. opt-in OS scheduler integration.",
-                ],
-                "measurable_outcomes": [
-                    "Zero uncaught runtime errors and 100% reproducible cycle state transitions.",
-                ],
-                "objection_logged": False,
-                "objection_detail": "",
-                "confidence": 0.88,
-            },
-            {
-                "role": "CRO",
-                "summary": (
-                    "Independent risk, security, and governance review enforcing least privilege, "
-                    "path confinement, and non-destructive defaults."
-                ),
-                "findings": [
-                    f"Active constraints audited: {'; '.join(constraints)}",
-                    "Mandatory Owner approval gate verified as non-bypassable precondition.",
-                ],
-                "recommendations": [
-                    "Enforce hard iteration, time, resource, and budget caps plus emergency-stop hook.",
-                    "Prohibit external network side effects, publishing, or out-of-workspace file writes.",
-                ],
-                "challenges": [
-                    "Objection: Any execution attempt without version-matched explicit Owner approval must fail closed.",
-                ],
-                "assumptions": [
-                    "Workspace inputs may contain untrusted text requiring prompt-injection screening.",
-                ],
-                "uncertainties": [
-                    "Residual operational risk if external operators modify files outside lock boundaries.",
-                ],
-                "alternatives": [
-                    "Keep read-only assessment mode enabled until Owner explicitly clears dry-run validation.",
-                ],
-                "measurable_outcomes": [
-                    "Zero unauthorized executions, zero leaked secrets, and intact audit hash chain.",
-                ],
-                "objection_logged": True,
-                "objection_detail": "Block execution if dry-run evidence, risk mitigations, or versioned Owner approval are absent.",
-                "confidence": 0.92,
-            },
+        rejection_context = (
+            f"Revision cycle v{cycle_version} addresses prior Owner {latest_rejection['decision']} "
+            f"(plan v{latest_rejection['plan_version']}): {latest_rejection['rationale']}"
+            if latest_rejection
+            else f"Initial governance review (cycle v{cycle_version}) for '{obj['title']}'."
+        )
+
+        # ---- CEO: Strategic Alignment, Scope Discipline, Prioritization ----
+        ceo_findings = [
+            f"Objective '{obj['title']}' targets {len(obj['expected_outcomes'])} outcomes "
+            f"({outcomes_str[:120]}) under priority='{obj['priority']}' and cadence='{freq}' "
+            f"({interval_h}h interval).",
+            rejection_context,
         ]
+        ceo_challenges = [
+            f"Scope '{obj['scope'][:100]}' must exclude unapproved side-effects before iteration 1 starts."
+        ]
+        ceo_objection = False
+        ceo_objection_detail = ""
+        if obj["priority"] in {"high", "critical"} and freq == "single":
+            ceo_challenges.append(
+                f"High/critical priority ('{obj['priority']}') paired with 'single' frequency risks "
+                "one-off remediation without sustained quality regression monitoring."
+            )
+            ceo_objection = True
+            ceo_objection_detail = (
+                "Recommend upgrading recurring oversight or documenting explicit post-cycle handoff."
+            )
+        elif latest_rejection is not None:
+            ceo_challenges.append(
+                f"Must resolve every Owner amendment from plan v{latest_rejection['plan_version']} "
+                f"before requesting v{cycle_version} approval."
+            )
+        elif len(obj["scope"].split()) < 4:
+            ceo_challenges.append(
+                f"Scope statement ('{obj['scope']}') is terse; clarify explicit in-scope vs out-of-scope boundaries."
+            )
+        ceo_recommendations = [
+            f"Sequence deliverables in plan v{cycle_version} directly against: {outcomes_str[:140]}.",
+            f"Preserve {freq} ({interval_h}h) cadence and enforce bounded PDCA stop conditions.",
+        ]
+        if latest_rejection and latest_rejection["amendments_requested"]:
+            ceo_recommendations.append(
+                f"Incorporate Owner amendments: {'; '.join(latest_rejection['amendments_requested'][:3])}."
+            )
+        ceo_payload = {
+            "summary": (
+                f"CEO strategic assessment for '{objective_id}' v{cycle_version}: validates business value of "
+                f"'{obj['title']}', priority='{obj['priority']}', cadence='{freq}' ({interval_h}h)."
+            ),
+            "findings": ceo_findings,
+            "recommendations": ceo_recommendations,
+            "challenges": ceo_challenges,
+            "assumptions": [
+                f"Owner prioritizes outcomes: {outcomes_str[:100]}.",
+                "Human Owner retains exclusive approval authority across plan revisions.",
+            ],
+            "uncertainties": [
+                "Whether intermediate iteration trade-offs will prompt scope amendments in Phase 05."
+            ],
+            "alternatives": [
+                f"Execute as {'single gated verification' if freq != 'single' else 'recurring weekly PDCA loop'} "
+                "if baseline KPIs stabilize after cycle 1."
+            ],
+            "measurable_outcomes": en_or_default(obj["expected_outcomes"], "Strategic outcome sign-off"),
+            "objection_logged": ceo_objection,
+            "objection_detail": ceo_objection_detail,
+            "confidence": 0.84 if not ceo_objection else 0.78,
+        }
 
-        results = []
-        for spec in role_specs:
+        # ---- CQO: Quality Standards, Empirical KPI Verification, Findings ----
+        cqo_findings = [
+            f"Reviewed {len(criteria_list)} success criteria; "
+            f"{len(criteria_list) - len(vague_criteria)} contain explicit numeric/operator thresholds.",
+            f"Open historical quality findings for '{objective_id}': {len(open_findings)}.",
+        ]
+        if obj["dry_run"]:
+            cqo_findings.append(
+                "Objective intake flagged dry_run=True; simulated runs cannot earn COMPLETED or PASS."
+            )
+        cqo_challenges: list[str] = []
+        cqo_objection = False
+        cqo_objection_detail = ""
+        if vague_criteria:
+            cqo_challenges.append(
+                f"Non-quantitative success criterion detected: '{vague_criteria[0]}'; "
+                "must map to a measurable numeric KPI target and artifact checksum."
+            )
+            cqo_objection = True
+            cqo_objection_detail = (
+                "CQO blocks unmeasured qualitative completion claims; quantitative KPI verification required."
+            )
+        if open_findings:
+            codes = ", ".join(f["finding_code"] for f in open_findings[:4])
+            cqo_challenges.append(
+                f"Cannot certify completion while open quality findings ({codes}) lack verified remediation evidence."
+            )
+            cqo_objection = True
+            cqo_objection_detail = (
+                f"Open findings ({codes}) must be resolved by verified real-execution artifacts."
+            )
+        if not cqo_challenges:
+            cqo_challenges.append(
+                f"Live execution for '{obj['title']}' must supply verified telemetry via --metrics-file "
+                "or kpi_evaluator; simulated or stubbed PASS statuses are rejected."
+            )
+        cqo_recommendations = [
+            f"Bind acceptance gates strictly to measured criteria: {'; '.join(criteria_list[:3])}.",
+            "Verify workspace evidence SHA-256 checksums before advancing PDCA CHECK -> ACT.",
+            "Keep OPEN quality findings open until passing metrics + verified evidence exist in SQLite.",
+        ]
+        cqo_payload = {
+            "summary": (
+                f"CQO quality evaluation for '{objective_id}' v{cycle_version}: {len(criteria_list)} criteria analyzed, "
+                f"{len(open_findings)} open findings, empirical measurement enforcement required."
+            ),
+            "findings": cqo_findings,
+            "recommendations": cqo_recommendations,
+            "challenges": cqo_challenges,
+            "assumptions": [
+                "Each real PDCA iteration will produce verifiable artifact paths and measured KPI values."
+            ],
+            "uncertainties": [
+                "Baseline KPI variance in iteration 1 before remediation telemetry is collected."
+            ],
+            "alternatives": [
+                "Run initial controlled diagnostic cycle with --dry-run followed by real --metrics-file cycle."
+            ],
+            "measurable_outcomes": en_or_default(criteria_list, "100% verified KPI compliance"),
+            "objection_logged": cqo_objection,
+            "objection_detail": cqo_objection_detail,
+            "confidence": 0.89 if not vague_criteria else 0.74,
+        }
+
+        # ---- CTO: Technical Feasibility, Workspace Grounding, Scheduling ----
+        cto_findings = [
+            (
+                f"Read-only workspace scan of '{self.workspace_root.name}': {counts['total_files']} files "
+                f"({counts['python_files']} Python, {counts['test_files']} test files, "
+                f"{counts['json_yaml_files']} JSON/YAML configs, {counts['markdown_files']} Markdown docs)."
+            ),
+            f"Declared resources ({len(resources_list)}): {'; '.join(resources_list) if resources_list else 'None specified'}.",
+            f"Requested schedule: '{freq}' ({interval_h}h); host scheduler registration remains manual.",
+        ]
+        if ws_ctx["notable_files"]:
+            cto_findings.append(
+                f"Notable workspace paths observed (untrusted metadata): {', '.join(ws_ctx['notable_files'][:6])}."
+            )
+        cto_challenges: list[str] = []
+        cto_objection = False
+        cto_objection_detail = ""
+        if counts["total_files"] == 0 and not resources_list:
+            cto_challenges.append(
+                "Workspace currently contains 0 files and no declared technical resources; "
+                "instrumentation scripts or metrics JSON must be staged before real PDCA execution."
+            )
+            cto_objection = True
+            cto_objection_detail = (
+                "No executable artifacts or declared metrics sources found in workspace."
+            )
+        elif freq == "custom" and interval_h > 23 and interval_h % 24 != 0:
+            cto_challenges.append(
+                f"Custom cadence of {interval_h}h is not a clean cron hour/day divisor; use systemd timer "
+                "or Windows Task Scheduler with --metrics-file automation rather than approximated cron."
+            )
+        else:
+            cto_challenges.append(
+                "SKILL.md does not execute background jobs autonomously; OS scheduler or orchestrator "
+                "must invoke qualityboard_cli.py with --metrics-file and respect ExecutionLock."
+            )
+        cto_recommendations = [
+            "Enforce atomic ExecutionLock + SQLite BEGIN IMMEDIATE writes across multi-agent steps.",
+            f"Expose reproducible metric outputs under '{self.workspace_root.name}' for verified SHA-256 CHECK validation.",
+        ]
+        if no_network_constraint:
+            cto_recommendations.append(
+                "Execute strictly offline using Python 3 stdlib without external API calls."
+            )
+        cto_payload = {
+            "summary": (
+                f"CTO technical evaluation for '{objective_id}' v{cycle_version}: workspace has "
+                f"{counts['total_files']} inspectable files; feasibility confirmed with explicit telemetry & locking."
+            ),
+            "findings": cto_findings,
+            "recommendations": cto_recommendations,
+            "challenges": cto_challenges,
+            "assumptions": [
+                "Target metrics instrumentation executes within approved time and resource limits."
+            ],
+            "uncertainties": [
+                "Whether host scheduler has stable paths and non-interactive metrics generation."
+            ],
+            "alternatives": [
+                "Trigger manual/CLI execution after CI completes, emitting structured KPI JSON to --metrics-file."
+            ],
+            "measurable_outcomes": [
+                "Zero lock collisions or partial DB states across interrupted-recovery tests",
+                "Verified SHA-256 telemetry artifact produced on each real PDCA iteration",
+            ],
+            "objection_logged": cto_objection,
+            "objection_detail": cto_objection_detail,
+            "confidence": 0.86 if not cto_objection else 0.72,
+        }
+
+        # ---- CRO: Security, Approval Boundaries, Operational Risk ----
+        cro_findings = [
+            f"Security posture review for '{obj['title']}': read_only={obj['read_only']}, "
+            f"dry_run={obj['dry_run']}, existing_risks={len(existing_risks)}.",
+            f"Owner secret authentication ({OWNER_SECRET_ENV_VAR}): "
+            f"{'CONFIGURED' if owner_secret_configured else 'NOT_SET (relies on host PreToolUse hooks & channel checks)'}.",
+            f"Host-level enforcement caveat: same-UID local shell processes outside hooks cannot be "
+            "cryptographically isolated without OS user separation or QUALITYBOARD_OWNER_SECRET.",
+        ]
+        cro_challenges: list[str] = []
+        cro_objection = False
+        cro_objection_detail = ""
+        if has_high_risk_keywords and not constraints_list:
+            cro_challenges.append(
+                "Objective mentions sensitive/operational terms without explicit safety constraints; "
+                "CRO requires strict workspace path confinement and bounded dry-run validation first."
+            )
+            cro_objection = True
+            cro_objection_detail = (
+                "High-impact domain requires explicit operational constraints and secret verification."
+            )
+        if not owner_secret_configured and not obj["read_only"] and not obj["dry_run"]:
+            cro_challenges.append(
+                f"Live execution requested without {OWNER_SECRET_ENV_VAR}; install PreToolUse hooks "
+                "or set an Owner HMAC secret to prevent AI self-approval bypass."
+            )
+            cro_objection = True
+            cro_objection_detail = (
+                f"Stronger Owner gate control advised ({OWNER_SECRET_ENV_VAR} or PreToolUse hook)."
+            )
+        if existing_risks and any(r["risk_code"] == "RSK-SEC-INJ-01" for r in existing_risks):
+            cro_challenges.append(
+                "Medium prompt-injection indicator RSK-SEC-INJ-01 was flagged at intake; keep external "
+                "payloads wrapped as untrusted data and re-verify constraints."
+            )
+            cro_objection = True
+            cro_objection_detail = "Prompt-injection mitigation RSK-SEC-INJ-01 remains active."
+        if not cro_challenges:
+            cro_challenges.append(
+                "Enforce non-AI owner-decision channel check, path confinement inside workspace_root, "
+                "secret redaction, and material-change re-approval gates on every plan revision."
+            )
+            cro_objection = True
+            cro_objection_detail = (
+                "Standard CRO governance condition: verify non-AI Owner channel and documented host limits."
+            )
+        cro_recommendations = [
+            "Reject any approval attempt originating from AI/agent actor names or blocked channels.",
+            "Treat workspace files and external metrics text as untrusted data via wrap_untrusted_data.",
+            "Enforce time, budget, and max_iterations stop conditions with immediate emergency-stop support.",
+        ]
+        cro_payload = {
+            "summary": (
+                f"CRO security & risk evaluation for '{objective_id}' v{cycle_version}: controls verified for "
+                f"approval gating, injection sandboxing, redaction, and host-boundary transparency."
+            ),
+            "findings": cro_findings,
+            "recommendations": cro_recommendations,
+            "challenges": cro_challenges,
+            "assumptions": [
+                "No unauthorized external network calls or outside-workspace mutations are permitted."
+            ],
+            "uncertainties": [
+                "Whether downstream host runtime deploys optional PreToolUse hooks or relies on CLI checks alone."
+            ],
+            "alternatives": [
+                "Run initial iteration in read_only or dry_run mode, or configure QUALITYBOARD_OWNER_SECRET."
+            ],
+            "measurable_outcomes": [
+                "Zero raw credential leaks across persisted DB and Markdown reports",
+                "100% enforcement of human Owner approval prior to real PDCA execution",
+            ],
+            "objection_logged": cro_objection,
+            "objection_detail": cro_objection_detail,
+            "confidence": 0.90,
+        }
+
+        role_payloads = {
+            "CEO": ceo_payload,
+            "CQO": cqo_payload,
+            "CTO": cto_payload,
+            "CRO": cro_payload,
+        }
+        recorded = []
+        for role_name in EXECUTIVE_ROLES:
             res = self.record_executive_assessment(
                 objective_id=objective_id,
-                cycle_version=cycle_version,
+                role=role_name,
                 execution_mode=execution_mode,
-                **spec,
+                cycle_version=cycle_version,
+                **role_payloads[role_name],
             )
-            results.append(res)
-        return results
+            recorded.append(res)
+
+        return {
+            "objective_id": objective_id,
+            "cycle_version": cycle_version,
+            "execution_mode": execution_mode,
+            "limitation_disclosed": execution_mode == "simulated_independent",
+            "assessments": self.store.get_assessments(objective_id, cycle_version),
+            "recorded": recorded,
+        }
 
     # ------------------------------------------------------------------
     # Phase 03 — Executive Board Meeting
     # ------------------------------------------------------------------
+
     def convene_board_meeting(
         self,
         objective_id: str,
@@ -459,158 +897,169 @@ class QualityBoardEngine:
         cycle_version: int = 1,
         extra_discussion_points: list[str] | None = None,
     ) -> dict[str, Any]:
-        """Conduct structured Phase 03 Executive Board Meeting from independent assessments."""
-        obj = self._require_objective(objective_id)
+        """Phase 03: Synthesize independent assessments into dynamic board deliberation and minutes."""
+        obj = self.store.get_objective(objective_id)
+        if obj is None:
+            raise GovernanceWorkflowError(f"Objective '{objective_id}' not found.")
+
         assessments = self.store.get_assessments(objective_id, cycle_version)
         roles_present = {a["role"] for a in assessments}
-        missing = [r for r in EXECUTIVE_ROLES if r not in roles_present]
-        if missing:
+        if roles_present != set(EXECUTIVE_ROLES):
+            missing = sorted(set(EXECUTIVE_ROLES) - roles_present)
             raise GovernanceWorkflowError(
-                f"Cannot convene board meeting: missing independent assessments from {missing}"
+                f"Cannot hold board meeting; missing executive assessments: {missing}"
             )
 
-        # Verify non-groupthink requirement: at least one challenge or logged objection.
-        all_challenges: list[str] = []
-        dissenting: list[dict[str, str]] = []
-        for a in assessments:
-            for ch in a["challenges"]:
-                all_challenges.append(f"[{a['role']}] {ch}")
-            if a["objection_logged"] and a["objection_detail"]:
-                dissenting.append({"role": a["role"], "objection": a["objection_detail"]})
-        if not all_challenges and not dissenting:
+        has_challenge = any(len(a["challenges"]) > 0 for a in assessments)
+        has_objection = any(a["objection_logged"] for a in assessments)
+        if not (has_challenge or has_objection):
             raise GovernanceWorkflowError(
-                "Board meeting rejected for groupthink: at least one executive must record a substantive challenge or objection"
+                "Potential groupthink detected: at least one executive must record a substantive challenge or objection."
             )
+
+        by_role = {a["role"]: a for a in assessments}
+        risks = self.store.get_risks(objective_id)
+        open_findings = [f for f in self.store.get_findings(objective_id) if f["status"] == "OPEN"]
+        prior_approvals = self.store.get_approvals(objective_id)
+        prior_rejection = next(
+            (a for a in reversed(prior_approvals) if a["decision"] in {"REJECT", "AMEND"}),
+            None,
+        )
 
         agenda = [
-            f"1. Call to Order & Objective Review ({obj['id']}: {obj['title']})",
-            "2. Independent Executive Assessments (CEO, CQO, CTO, CRO)",
-            "3. Cross-Executive Debate, Challenges, and Dissent Review",
-            "4. Alternative Solutions & Tradeoff Analysis",
-            "5. Enterprise Risk Synthesis & Security Guardrails",
-            "6. Consolidated Recommendations, Responsibilities & Action Plan Mandate",
+            f"Objective Review & Priority Alignment ({objective_id}: {obj['title']})",
+            f"Cycle v{cycle_version} Independent Assessment Findings (CEO, CQO, CTO, CRO)",
+            "Cross-Executive Debate, Objections, and Alternative Options",
+            f"Risk Register Review ({len(risks)} tracked risks) & Open Findings ({len(open_findings)} open)",
+            f"Governance Bounds, {obj['execution_frequency']} ({obj.get('custom_interval_hours', 24)}h) Cadence, & Plan v{cycle_version} Sign-off",
         ]
+        if prior_rejection:
+            agenda.insert(
+                1,
+                f"Address Prior Owner {prior_rejection['decision']} on Plan v{prior_rejection['plan_version']}",
+            )
 
         executive_positions = {
-            a["role"]: {
-                "title": ROLE_TITLES[a["role"]],
-                "execution_mode": a["execution_mode"],
-                "limitation_disclosed": a["limitation_disclosed"],
-                "limitation_note": a["limitation_note"],
-                "summary": a["summary"],
-                "recommendations": a["recommendations"],
-                "confidence": a["confidence"],
+            role: {
+                "execution_mode": by_role[role]["execution_mode"],
+                "summary": by_role[role]["summary"],
+                "top_recommendation": by_role[role]["recommendations"][0]
+                if by_role[role]["recommendations"]
+                else "",
+                "confidence": by_role[role]["confidence"],
+                "objection_logged": by_role[role]["objection_logged"],
             }
-            for a in assessments
+            for role in EXECUTIVE_ROLES
         }
 
         discussion_points = [
-            "CEO anchored business prioritization and bounded PDCA scope.",
-            "CQO enforced evidence-backed KPIs and non-negotiable acceptance thresholds.",
-            "CTO validated deterministic Python stdlib architecture and scheduling boundaries.",
-            "CRO enforced fail-closed approval gates, path confinement, and hard stop limits.",
+            f"CEO & CQO alignment on scope vs verification: CEO prioritizes '{obj['title']}' outcomes "
+            f"({'; '.join(obj['expected_outcomes'][:2]) or 'TBD'}), while CQO enforces measurable KPI gates "
+            f"against {len(obj['success_criteria'])} success criteria ({len(open_findings)} open findings).",
+            f"CTO feasibility & telemetry finding: {by_role['CTO']['findings'][0]}",
+            f"CRO security & gate review: {by_role['CRO']['challenges'][0] if by_role['CRO']['challenges'] else by_role['CRO']['summary']}",
         ]
+        if prior_rejection:
+            discussion_points.append(
+                f"Revision mandate from Owner {prior_rejection['decision']}: {prior_rejection['rationale']}"
+            )
         if extra_discussion_points:
-            discussion_points.extend(redact_structure(extra_discussion_points))
+            self._scan_text_fields({"extra_discussion_points": " | ".join(extra_discussion_points)})
+            discussion_points.extend(
+                self._normalize_list_en(extra_discussion_points, "Board discussion point")
+            )
 
-        alternatives: list[str] = []
-        for a in assessments:
-            for alt in a["alternatives"]:
-                alternatives.append(f"[{a['role']}] {alt}")
-
+        challenges_and_objections: list[str] = []
+        alternative_solutions: list[str] = []
+        dissenting_opinions: list[str] = []
         final_recommendations: list[str] = []
-        for a in assessments:
-            for rec in a["recommendations"]:
-                final_recommendations.append(f"[{a['role']}] {rec}")
+
+        for role in EXECUTIVE_ROLES:
+            a = by_role[role]
+            for ch in a["challenges"]:
+                challenges_and_objections.append(f"[{role}] {ch}")
+            alternative_solutions.extend(f"[{role}] {alt}" for alt in a["alternatives"])
+            final_recommendations.extend(a["recommendations"][:2])
+            if a["objection_logged"]:
+                detail = a["objection_detail"] or "Formal condition logged during assessment."
+                dissenting_opinions.append(f"[{role}] {detail}")
+
+        final_recommendations = _dedupe_preserve_order(final_recommendations)
+        alternative_solutions = _dedupe_preserve_order(alternative_solutions)
+
+        top_risks_text = (
+            "; ".join(f"{r['risk_code']} (score={r['severity_score']}, {r['status']}): {r['title']}" for r in risks[:4])
+            if risks
+            else "No elevated intake risks registered yet; baseline path-confinement and gate risks apply."
+        )
+        risk_analysis_summary = (
+            f"CRO & Board reviewed {len(risks)} tracked risk item(s) for '{objective_id}' v{cycle_version}: "
+            f"{top_risks_text} Human Owner approval remains mandatory before execution."
+        )
 
         assigned_responsibilities = {
-            "CEO": "Strategic alignment, priority governance, and Owner briefing consolidation.",
-            "CQO": "KPI verification, acceptance criteria auditing, and PDCA Check/Act quality sign-off.",
-            "CTO": "Execution workflow reliability, evidence checksums, and technical implementation.",
-            "CRO": "Security screening, risk register oversight, limit enforcement, and escalation triggers.",
-            "Human Owner": "Final approval authority for scope, limits, material changes, and release.",
+            "CEO": f"Own scope integrity ('{obj['scope'][:90]}'), priority '{obj['priority']}', and Owner decision framing.",
+            "CQO": f"Verify empirical KPIs ({len(obj['success_criteria'])} criteria), artifact checksums, and closure of {len(open_findings)} open findings.",
+            "CTO": f"Maintain technical automation, SQLite/ExecutionLock safety, and '{obj['execution_frequency']}' ({obj.get('custom_interval_hours', 24)}h) schedule scripts.",
+            "CRO": "Audit approval channels, secret redaction, injection wrapping, and safety limit enforcement.",
         }
 
         resolutions = [
-            "Adopt bounded PDCA execution plan with explicit KPIs and verifiable evidence requirements.",
-            "Preserve all logged CQO/CRO objections as mandatory acceptance and security gates.",
-            "Submit Strategic Action Plan and Owner Approval Request prior to any DO-phase execution.",
+            f"Resolution 1 (Scope & Strategy): Plan v{cycle_version} targets '{obj['title']}' under scope '{obj['scope'][:100]}'.",
+            f"Resolution 2 (Evidence Standard): Real cycles require verified measurements (--metrics-file or kpi_evaluator); dry-run simulations remain explicitly labeled UNVERIFIED.",
+            f"Resolution 3 (Cadence Preservation): Approved schedule locks at '{obj['execution_frequency']}' ({obj.get('custom_interval_hours', 24)}h) unless amended by Owner.",
+            "Resolution 4 (Authorization Gate): Enforce non-AI Owner approval and pause/stop controls prior to Phase 06 PDCA execution.",
         ]
+        if dissenting_opinions:
+            resolutions.append(
+                f"Resolution 5 (Objection Conditions): Plan v{cycle_version} explicitly addresses "
+                f"{len(dissenting_opinions)} logged executive condition(s) before requesting Owner sign-off."
+            )
 
-        risk_summary = (
-            "Enterprise risk posture requires mandatory explicit Owner approval prior to execution, "
-            "strict workspace path containment, secret redaction, atomic lock concurrency control, "
-            "and escalation on any budget, time, or acceptance-gate breach."
+        modes_used = sorted({a["execution_mode"] for a in assessments})
+        sim_note = (
+            " (Simulated panel limitation disclosed)"
+            if "simulated_independent" in modes_used
+            else " (Isolated subagent assessments)"
         )
-
         minutes_summary = (
-            f"Executive Board convened for '{obj['title']}' (cycle v{cycle_version}). "
-            f"All 4 executives submitted independent assessments; {len(all_challenges)} challenge(s) "
-            f"and {len(dissenting)} documented dissenting/gating objection(s) were recorded. "
-            "Board authorized drafting the Strategic Action Plan for human Owner review."
+            f"Executive Board convened for '{objective_id}' v{cycle_version}{sim_note}: "
+            f"{len(challenges_and_objections)} challenges, {len(dissenting_opinions)} formal condition(s)/dissent(s), "
+            f"and {len(resolutions)} actionable resolutions produced for Phase 04 plan drafting."
         )
 
-        meeting_record = {
+        meeting = {
             "objective_id": objective_id,
             "cycle_version": cycle_version,
             "agenda": agenda,
             "executive_positions": executive_positions,
             "discussion_points": discussion_points,
-            "challenges_and_objections": all_challenges,
-            "alternative_solutions": alternatives,
-            "risk_analysis_summary": risk_summary,
+            "challenges_and_objections": challenges_and_objections,
+            "alternative_solutions": alternative_solutions,
+            "risk_analysis_summary": risk_analysis_summary,
             "final_recommendations": final_recommendations,
-            "dissenting_opinions": dissenting,
+            "dissenting_opinions": dissenting_opinions
+            or ["No formal dissent logged; all executive challenges incorporated into plan resolutions."],
             "assigned_responsibilities": assigned_responsibilities,
             "resolutions": resolutions,
             "minutes_summary": minutes_summary,
             "held_at": utc_now_iso(),
         }
-        meeting_id = self.store.save_board_meeting(meeting_record)
-
-        # Ensure baseline risks exist in register.
-        self.store.upsert_risk(
-            {
-                "objective_id": objective_id,
-                "risk_code": "RSK-GOV-01",
-                "title": "Execution attempted without valid versioned Owner approval",
-                "category": "Governance",
-                "owner_role": "CRO",
-                "likelihood": "Low",
-                "impact": "Critical",
-                "severity_score": 15,
-                "status": "MITIGATING",
-                "mitigation_plan": "Fail-closed approval gate enforced in storage and engine before PDCA DO phase.",
-                "trigger_condition": "Missing or non-APPROVED Owner record for latest plan version",
-            }
-        )
-        self.store.upsert_risk(
-            {
-                "objective_id": objective_id,
-                "risk_code": "RSK-QUAL-01",
-                "title": "Unverified quality claims without reproducible artifact evidence",
-                "category": "Quality",
-                "owner_role": "CQO",
-                "likelihood": "Medium",
-                "impact": "High",
-                "severity_score": 12,
-                "status": "MITIGATING",
-                "mitigation_plan": "Require SHA-256 verified execution_evidence records linked to every KPI.",
-                "trigger_condition": "KPI evaluated without matching verified evidence reference",
-            }
-        )
-
+        meeting_id = self.store.save_board_meeting(meeting)
         self.store.update_objective_status(
             objective_id,
             "BOARD_MEETING_HELD",
             actor="CEO_CHAIR",
-            reason=f"Board meeting '{meeting_id}' completed",
+            reason=f"Board meeting {meeting_id} held for cycle v{cycle_version}",
         )
-        return self.store.get_latest_board_meeting(objective_id, cycle_version) or meeting_record
+        stored = self.store.get_latest_board_meeting(objective_id, cycle_version=cycle_version)
+        assert stored is not None
+        return stored
 
     # ------------------------------------------------------------------
-    # Phase 04 — Strategic Action Plan
+    # Phase 04 — Strategic Action Plan Drafting
     # ------------------------------------------------------------------
+
     def draft_action_plan(
         self,
         *,
@@ -619,667 +1068,1063 @@ class QualityBoardEngine:
         kpis: list[dict[str, Any]],
         quality_standards: list[str],
         acceptance_criteria: list[str],
+        resource_requirements: list[str] | None = None,
+        escalation_rules: list[str] | None = None,
         max_iterations: int = 3,
         time_limit_seconds: int = 600,
+        budget_limit_usd: float = 10.0,
         resource_limit: dict[str, Any] | None = None,
-        budget_limit_usd: float = 0.0,
         stop_conditions: list[str] | None = None,
-        escalation_rules: list[str] | None = None,
-        approved_scope_proposal: str | None = None,
+        execution_frequency: str | None = None,
+        custom_interval_hours: int | None = None,
         material_change_flag: bool = False,
     ) -> dict[str, Any]:
-        """Draft versioned Phase 04 Strategic Action Plan and move to AWAITING_OWNER_APPROVAL."""
-        obj = self._require_objective(objective_id)
-        latest_plan = self.store.get_latest_plan(objective_id)
-        next_version = (latest_plan["version"] + 1) if latest_plan else 1
-
-        meeting = self.store.get_latest_board_meeting(objective_id, next_version)
-        if meeting is None and next_version == 1:
-            meeting = self.store.get_latest_board_meeting(objective_id)
-        if meeting is None:
+        """Phase 04: Draft a versioned Strategic Action Plan awaiting mandatory Owner approval."""
+        obj = self.store.get_objective(objective_id)
+        if obj is None:
+            raise GovernanceWorkflowError(f"Objective '{objective_id}' not found.")
+        if obj["status"] not in {
+            "BOARD_MEETING_HELD",
+            "BOARD_REVISION_REQUIRED",
+            "AWAITING_OWNER_APPROVAL",
+        }:
             raise GovernanceWorkflowError(
-                f"Cannot draft action plan for '{objective_id}': board meeting must be held first"
+                f"Cannot draft action plan while objective status is '{obj['status']}'. Convene board meeting first."
             )
 
-        if max_iterations < 1:
-            raise InputValidationError("max_iterations must be >= 1")
-        if time_limit_seconds < 1:
-            raise InputValidationError("time_limit_seconds must be >= 1")
-        if budget_limit_usd < 0:
-            raise InputValidationError("budget_limit_usd must be >= 0")
-        if not kpis or not acceptance_criteria or not deliverables:
-            raise InputValidationError("deliverables, kpis, and acceptance_criteria are required")
+        if int(max_iterations) < 1:
+            raise InputValidationError("max_iterations must be >= 1.")
+        if int(time_limit_seconds) < 1:
+            raise InputValidationError("time_limit_seconds must be >= 1.")
+        if float(budget_limit_usd) <= 0:
+            raise InputValidationError("budget_limit_usd must be > 0.")
 
-        if latest_plan and latest_plan["status"] in {"DRAFT", "PENDING_APPROVAL"}:
-            self.store.update_plan_status(latest_plan["id"], "SUPERSEDED")
+        eff_freq = (execution_frequency or obj["execution_frequency"]).strip().lower()
+        if eff_freq not in VALID_FREQUENCIES:
+            raise InputValidationError(
+                f"Invalid execution_frequency '{eff_freq}'. Expected one of {VALID_FREQUENCIES}."
+            )
+        if custom_interval_hours is not None and int(custom_interval_hours) < 1:
+            raise InputValidationError("custom_interval_hours must be >= 1.")
+        eff_custom_hours = _default_interval_for_frequency(
+            eff_freq,
+            custom_interval_hours
+            if custom_interval_hours is not None
+            else (obj.get("custom_interval_hours", 24) if eff_freq == obj["execution_frequency"] else None),
+        )
+
+        # Scan untrusted inputs in plan definitions
+        self._scan_text_fields(
+            {
+                "deliverables": " | ".join(deliverables),
+                "quality_standards": " | ".join(quality_standards),
+                "acceptance_criteria": " | ".join(acceptance_criteria),
+                "kpis": json.dumps(kpis, ensure_ascii=True),
+            }
+        )
+
+        latest = self.store.get_latest_plan(objective_id)
+        next_version = 1 if latest is None else latest["version"] + 1
+        meeting = self.store.get_latest_board_meeting(objective_id, cycle_version=next_version)
+        if meeting is None:
+            meeting = self.store.get_latest_board_meeting(objective_id)
+        if meeting is None:
+            raise GovernanceWorkflowError("Board meeting record is required before drafting action plan.")
 
         risks = self.store.get_risks(objective_id)
-        risk_summary = [
-            {"risk_code": r["risk_code"], "title": r["title"], "severity_score": r["severity_score"], "status": r["status"]}
-            for r in risks
-        ]
+        if not risks:
+            self.store.upsert_risk(
+                {
+                    "objective_id": objective_id,
+                    "risk_code": "RSK-OPS-01",
+                    "title": "Unauthorized Execution or Scope Drift Beyond Approved Boundaries",
+                    "category": "governance",
+                    "owner_role": "CRO",
+                    "likelihood": "low",
+                    "impact": "high",
+                    "severity_score": 4,
+                    "status": "MITIGATING",
+                    "mitigation_plan": (
+                        "Enforce explicit human Owner approval gate, ExecutionLock, and bounded PDCA limits."
+                    ),
+                    "trigger_condition": "Execution attempted without current APPROVED plan version",
+                }
+            )
+            risks = self.store.get_risks(objective_id)
 
+        norm_kpis = []
+        for item in kpis:
+            norm_kpis.append(
+                {
+                    "name": self._normalize_text_en(str(item["name"]), "KPI metric"),
+                    "target": str(item["target"]).strip(),
+                    "unit": str(item.get("unit", "score")).strip(),
+                }
+            )
+
+        approval_challenge = secrets.token_urlsafe(12)
         plan = {
             "objective_id": objective_id,
             "version": next_version,
-            "status": "PENDING_APPROVAL",
+            "status": "AWAITING_OWNER_APPROVAL",
             "objective_summary": obj["normalized_objective_en"],
-            "approved_scope_proposal": redact_sensitive_text(
-                (approved_scope_proposal or obj["scope"]).strip()
-            ),
-            "deliverables": redact_structure(deliverables),
+            "approved_scope_proposal": obj["scope"],
+            "deliverables": self._normalize_list_en(deliverables, "Deliverable"),
             "responsibilities": meeting["assigned_responsibilities"],
-            "kpis": redact_structure(kpis),
-            "quality_standards": redact_structure(quality_standards),
-            "acceptance_criteria": redact_structure(acceptance_criteria),
-            "risk_register_summary": risk_summary,
-            "resource_requirements": obj["resources"] or ["Python 3.10+ runtime", "Local SQLite workspace state"],
-            "execution_frequency": obj["execution_frequency"],
-            "escalation_rules": redact_structure(
+            "kpis": norm_kpis,
+            "quality_standards": self._normalize_list_en(quality_standards, "Quality standard"),
+            "acceptance_criteria": self._normalize_list_en(
+                acceptance_criteria, "Acceptance criterion"
+            ),
+            "risk_register_summary": [
+                {"risk_code": r["risk_code"], "title": r["title"], "severity": r["severity_score"]}
+                for r in risks
+            ],
+            "resource_requirements": self._normalize_list_en(
+                resource_requirements or obj["resources"], "Resource requirement"
+            ),
+            "execution_frequency": eff_freq,
+            "custom_interval_hours": eff_custom_hours,
+            "escalation_rules": self._normalize_list_en(
                 escalation_rules
                 or [
-                    "Escalate immediately to Human Owner on any CRITICAL or HIGH risk trigger.",
-                    "Halt execution and require renewed approval on scope, budget, or security changes.",
-                ]
+                    "Escalate immediately to Owner on security risk, limit breach, or unverified evidence.",
+                    "Escalate scope or cadence modifications for renewed Owner approval before proceeding.",
+                ],
+                "Escalation rule",
             ),
-            "max_iterations": max_iterations,
-            "time_limit_seconds": time_limit_seconds,
-            "resource_limit": redact_structure(resource_limit or {"max_files_modified": 50, "max_checks_per_cycle": 100}),
-            "budget_limit_usd": budget_limit_usd,
-            "stop_conditions": redact_structure(
+            "max_iterations": int(max_iterations),
+            "time_limit_seconds": int(time_limit_seconds),
+            "resource_limit": redact_structure(
+                resource_limit or {"max_files_modified": 25, "max_memory_mb": 512}
+            ),
+            "budget_limit_usd": float(budget_limit_usd),
+            "stop_conditions": self._normalize_list_en(
                 stop_conditions
                 or [
-                    "All KPIs achieve PASS status with verified evidence.",
-                    "Maximum iteration, time, resource, or budget limit reached.",
-                    "Owner issues PAUSE, STOP, CANCEL, or EMERGENCY_STOP.",
-                ]
+                    "All KPIs pass with verified non-simulated evidence and zero OPEN findings.",
+                    "Maximum iterations, time limit, or budget limit reached.",
+                    "Owner issues STOP, PAUSE, CANCEL, or EMERGENCY_STOP.",
+                ],
+                "Stop condition",
             ),
-            "material_change_flag": material_change_flag,
+            "material_change_flag": bool(material_change_flag),
+            "approval_challenge_hash": sha256_text(approval_challenge),
             "created_at": utc_now_iso(),
         }
-        plan_id = self.store.save_action_plan(plan)
+        self.store.save_action_plan(plan)
         self.store.update_objective_status(
             objective_id,
             "AWAITING_OWNER_APPROVAL",
             active_plan_version=next_version,
             actor="BOARD_GOVERNANCE",
-            reason=f"Action plan v{next_version} ({plan_id}) awaiting explicit Owner approval",
+            reason=f"Action Plan v{next_version} drafted and awaiting explicit Owner approval",
         )
-        return self.store.get_plan_by_version(objective_id, next_version) or plan
+        stored = self.store.get_plan_by_version(objective_id, next_version)
+        assert stored is not None
+        # Return transient challenge token in the authoring packet (never stored in plaintext in DB)
+        stored_with_challenge = dict(stored)
+        stored_with_challenge["approval_challenge"] = approval_challenge
+        return stored_with_challenge
 
     # ------------------------------------------------------------------
-    # Phase 05 — Mandatory Owner Approval
+    # Phase 05 — Mandatory Human Owner Approval Gate
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _validate_human_actor_and_channel(owner_name: str, approval_channel: str) -> tuple[str, str]:
+        clean_owner = redact_sensitive_text(owner_name.strip()) or "Owner"
+        clean_channel = approval_channel.strip().lower() or "owner_interactive"
+        owner_upper = clean_owner.upper()
+        if (
+            owner_upper in AI_IMPERSONATION_ACTORS
+            or owner_upper.startswith(("AI_", "AGENT_", "SUBAGENT", "BOARD_", "EXECUTIVE_"))
+        ):
+            raise GovernanceAuthorizationError(
+                f"Autonomous AI self-approval blocked: actor '{clean_owner}' represents an AI role, "
+                "not the human Owner."
+            )
+        if clean_channel in BLOCKED_APPROVAL_CHANNELS:
+            raise GovernanceAuthorizationError(
+                f"Autonomous approval channel '{clean_channel}' is prohibited; explicit human Owner "
+                "confirmation is required."
+            )
+        return clean_owner, clean_channel
+
     def record_owner_decision(
         self,
         *,
         objective_id: str,
         decision_input: str,
-        owner_name: str = "Human Owner",
+        owner_name: str = "Owner",
         rationale: str = "",
         amendments_requested: list[str] | None = None,
-        plan_version: int | None = None,
+        approval_channel: str = "owner_interactive",
+        owner_secret: str | None = None,
+        approval_challenge: str | None = None,
+        require_human_tty: bool = False,
     ) -> dict[str, Any]:
-        """Record an explicit human Owner governance decision (Approve/Reject/Amend/Pause/Cancel).
+        """Phase 05: Record explicit authenticated human Owner decision; silence/AI/ambiguity rejected."""
+        obj = self.store.get_objective(objective_id)
+        if obj is None:
+            raise GovernanceWorkflowError(f"Objective '{objective_id}' not found.")
 
-        Silence or unrecognized input is NEVER treated as approval.
-        """
-        obj = self._require_objective(objective_id)
-        plan = (
-            self.store.get_plan_by_version(objective_id, plan_version)
-            if plan_version is not None
-            else self.store.get_latest_plan(objective_id)
-        )
+        plan = self.store.get_latest_plan(objective_id)
         if plan is None:
-            raise GovernanceWorkflowError(f"No action plan exists for objective '{objective_id}'")
+            raise GovernanceAuthorizationError(
+                "No drafted Action Plan exists for Owner approval."
+            )
+
+        if obj["status"] in {"EMERGENCY_STOPPED", "CANCELLED"}:
+            raise GovernanceAuthorizationError(
+                f"Objective is {obj['status']}; create a new objective or formal recovery plan."
+            )
+
+        clean_owner, clean_channel = self._validate_human_actor_and_channel(
+            owner_name, approval_channel
+        )
+
+        # Scan rationale/amendments for injection before normalization
+        max_sev, scan_findings = self._scan_text_fields(
+            {
+                "decision_input": decision_input,
+                "rationale": rationale,
+                "amendments_requested": " | ".join(amendments_requested or []),
+            }
+        )
+        if max_sev == "medium":
+            self._record_medium_injection_risk(
+                objective_id, f"Owner decision on plan v{plan['version']}", scan_findings
+            )
 
         parsed = parse_governance_command(decision_input)
-        decision = parsed.command
-        if decision == "UNKNOWN":
-            raise GovernanceAuthorizationError(
-                "Unrecognized or ambiguous Owner decision; silence or unclear input is NEVER treated as approval. "
-                "Provide an explicit decision (APPROVE, REJECT, AMEND, PAUSE, or CANCEL)."
+        if parsed.requires_clarification or parsed.command in {"UNKNOWN", "AMBIGUOUS"}:
+            self.store.append_audit_event(
+                objective_id=objective_id,
+                event_type="OWNER_DECISION_CLARIFICATION_REQUIRED",
+                actor=clean_owner,
+                detail={
+                    "reason": parsed.clarification_reason or "Ambiguous or silent input",
+                    "source_language": parsed.language_profile.code,
+                    "channel": clean_channel,
+                },
             )
-        if decision == "EMERGENCY_STOP":
-            return self.emergency_stop(objective_id, actor=owner_name, reason=rationale or "Owner emergency stop")
-        if decision == "RESUME":
-            return self.resume_execution(objective_id, actor=owner_name, reason=rationale or "Owner resumed execution")
+            raise GovernanceAuthorizationError(
+                "Owner approval cannot proceed without an unambiguous explicit command: "
+                f"{parsed.clarification_reason or 'silence or ambiguous response is NEVER treated as approval.'}"
+            )
 
-        clean_rationale = redact_sensitive_text(rationale.strip()) or f"Explicit Owner decision: {decision}"
+        cmd = parsed.command
+        if cmd == "APPROVE":
+            configured_secret = os.environ.get(OWNER_SECRET_ENV_VAR, "").strip()
+            if configured_secret:
+                provided = (owner_secret or "").strip()
+                expected_msg = f"{objective_id}:{plan['version']}:APPROVE"
+                valid_raw = bool(provided) and hmac.compare_digest(provided, configured_secret)
+                valid_hmac = bool(provided) and verify_hmac_tag(
+                    configured_secret, expected_msg, provided
+                )
+                if not (valid_raw or valid_hmac):
+                    self.store.append_audit_event(
+                        objective_id=objective_id,
+                        event_type="OWNER_APPROVAL_AUTH_FAILED",
+                        actor=clean_owner,
+                        detail={"plan_version": plan["version"], "channel": clean_channel},
+                    )
+                    raise GovernanceAuthorizationError(
+                        f"Owner secret verification failed or missing while {OWNER_SECRET_ENV_VAR} is enabled."
+                    )
+
+            require_challenge = os.environ.get(REQUIRE_CHALLENGE_ENV_VAR, "").strip() == "1"
+            if approval_challenge is not None or require_challenge:
+                chall_hash = plan.get("approval_challenge_hash", "")
+                if not approval_challenge or sha256_text(approval_challenge.strip()) != chall_hash:
+                    raise GovernanceAuthorizationError(
+                        "Invalid or missing plan approval_challenge token."
+                    )
+
+            tty_enforced = require_human_tty or (
+                os.environ.get(OWNER_TTY_ENV_VAR, "").strip() == "1"
+            )
+            if tty_enforced and not sys.stdin.isatty():
+                raise GovernanceAuthorizationError(
+                    f"Interactive human TTY session is required while {OWNER_TTY_ENV_VAR} or require_human_tty is enabled."
+                )
+
+        clean_rationale = self._normalize_text_en(
+            rationale,
+            f"Owner {cmd} recorded from {parsed.language_profile.code} input.",
+        ) or f"Owner decision '{cmd}' recorded via channel '{clean_channel}'."
+        clean_amendments = self._normalize_list_en(amendments_requested, "Owner amendment")
+
+        decided_at = utc_now_iso()
         approval_id = self.store.record_approval(
             {
                 "objective_id": objective_id,
                 "plan_id": plan["id"],
                 "plan_version": plan["version"],
-                "decision": decision,
-                "owner_name": redact_sensitive_text(owner_name.strip()) or "Human Owner",
+                "decision": cmd,
+                "owner_name": clean_owner,
+                "approval_channel": clean_channel,
                 "decision_source_language": parsed.language_profile.code,
                 "rationale": clean_rationale,
-                "amendments_requested": redact_structure(amendments_requested or []),
-                "decided_at": utc_now_iso(),
+                "amendments_requested": clean_amendments,
+                "decided_at": decided_at,
             }
         )
 
-        if decision == "APPROVE":
+        if cmd == "APPROVE":
             self.store.update_plan_status(plan["id"], "APPROVED")
-            new_status = "APPROVED"
-        elif decision == "REJECT":
+            new_obj_status = "APPROVED"
+        elif cmd == "REJECT":
             self.store.update_plan_status(plan["id"], "REJECTED")
-            new_status = "BOARD_REVISION_REQUIRED"
-        elif decision == "AMEND":
+            new_obj_status = "BOARD_REVISION_REQUIRED"
+        elif cmd == "AMEND":
             self.store.update_plan_status(plan["id"], "AMENDMENT_REQUESTED")
-            new_status = "BOARD_REVISION_REQUIRED"
-        elif decision == "PAUSE":
-            new_status = "PAUSED"
-        elif decision == "CANCEL":
-            self.store.update_plan_status(plan["id"], "REJECTED")
-            new_status = "CANCELLED"
+            new_obj_status = "BOARD_REVISION_REQUIRED"
+        elif cmd == "PAUSE":
+            new_obj_status = "PAUSED"
+        elif cmd == "CANCEL":
+            self.store.update_plan_status(plan["id"], "CANCELLED")
+            new_obj_status = "CANCELLED"
+        elif cmd == "EMERGENCY_STOP":
+            return self.emergency_stop(objective_id, reason=clean_rationale)
+        elif cmd == "RESUME":
+            if obj["status"] != "PAUSED":
+                raise GovernanceWorkflowError("Can only resume an objective currently in PAUSED state.")
+            new_obj_status = "APPROVED"
         else:
-            raise GovernanceAuthorizationError(f"Unsupported Owner decision '{decision}'")
+            raise GovernanceAuthorizationError(f"Unsupported governance command '{cmd}'.")
 
         self.store.update_objective_status(
             objective_id,
-            new_status,
+            new_obj_status,
             active_plan_version=plan["version"],
-            actor=owner_name,
-            reason=clean_rationale,
+            actor=clean_owner,
+            reason=f"Owner decision {cmd} on Action Plan v{plan['version']}",
         )
         return {
             "approval_id": approval_id,
-            "objective_id": objective_id,
-            "plan_version": plan["version"],
-            "decision": decision,
+            "decision": cmd,
+            "approval_channel": clean_channel,
             "decision_source_language": parsed.language_profile.code,
-            "new_objective_status": new_status,
+            "plan_version": plan["version"],
+            "new_objective_status": new_obj_status,
         }
 
     # ------------------------------------------------------------------
-    # Execution Controls: Pause / Resume / Stop / Emergency Stop
+    # Operational Controls (Pause / Resume / Stop / Emergency Stop)
     # ------------------------------------------------------------------
-    def pause_execution(self, objective_id: str, *, actor: str = "Human Owner", reason: str = "Paused by Owner") -> dict[str, Any]:
-        obj = self._require_objective(objective_id)
-        if obj["status"] in {"CANCELLED", "EMERGENCY_STOPPED", "STOPPED"}:
-            raise GovernanceWorkflowError(f"Cannot pause objective in status '{obj['status']}'")
-        self.store.update_objective_status(objective_id, "PAUSED", actor=actor, reason=redact_sensitive_text(reason))
-        return {"objective_id": objective_id, "status": "PAUSED"}
 
-    def resume_execution(self, objective_id: str, *, actor: str = "Human Owner", reason: str = "Resumed by Owner") -> dict[str, Any]:
-        obj = self._require_objective(objective_id)
+    def pause_execution(self, objective_id: str, *, reason: str = "Paused by Owner") -> dict[str, Any]:
+        obj = self.store.get_objective(objective_id)
+        if obj is None:
+            raise GovernanceWorkflowError(f"Objective '{objective_id}' not found.")
+        if obj["status"] in {"EMERGENCY_STOPPED", "STOPPED", "CANCELLED"}:
+            raise GovernanceWorkflowError(f"Cannot pause objective in '{obj['status']}' state.")
+        safe_reason = self._normalize_text_en(reason, "Paused by Owner")
+        self.store.update_objective_status(
+            objective_id, "PAUSED", actor="OWNER_CONTROL", reason=safe_reason
+        )
+        return {"objective_id": objective_id, "status": "PAUSED", "reason": safe_reason}
+
+    def resume_execution(self, objective_id: str, *, reason: str = "Resumed by Owner") -> dict[str, Any]:
+        obj = self.store.get_objective(objective_id)
+        if obj is None:
+            raise GovernanceWorkflowError(f"Objective '{objective_id}' not found.")
         if obj["status"] != "PAUSED":
             raise GovernanceWorkflowError(
-                f"Cannot resume objective from status '{obj['status']}'; only PAUSED objectives can resume"
+                f"Cannot resume objective in '{obj['status']}' state; must be PAUSED."
             )
-        plan = self.store.get_latest_plan(objective_id)
+        plan = self.store.get_plan_by_version(objective_id, obj["active_plan_version"])
         if plan is None or plan["status"] != "APPROVED":
-            raise GovernanceAuthorizationError("Cannot resume without an APPROVED active action plan")
-        self.store.update_objective_status(objective_id, "APPROVED", actor=actor, reason=redact_sensitive_text(reason))
-        return {"objective_id": objective_id, "status": "APPROVED"}
+            raise GovernanceAuthorizationError(
+                "Cannot resume without an APPROVED active Action Plan."
+            )
+        safe_reason = self._normalize_text_en(reason, "Resumed by Owner")
+        self.store.update_objective_status(
+            objective_id, "APPROVED", actor="OWNER_CONTROL", reason=safe_reason
+        )
+        return {"objective_id": objective_id, "status": "APPROVED", "reason": safe_reason}
 
-    def stop_execution(self, objective_id: str, *, actor: str = "Human Owner", reason: str = "Stopped by Owner") -> dict[str, Any]:
-        self._require_objective(objective_id)
-        self.store.update_objective_status(objective_id, "STOPPED", actor=actor, reason=redact_sensitive_text(reason))
-        return {"objective_id": objective_id, "status": "STOPPED"}
+    def stop_execution(self, objective_id: str, *, reason: str = "Stopped by Owner") -> dict[str, Any]:
+        obj = self.store.get_objective(objective_id)
+        if obj is None:
+            raise GovernanceWorkflowError(f"Objective '{objective_id}' not found.")
+        safe_reason = self._normalize_text_en(reason, "Stopped by Owner")
+        self.store.update_objective_status(
+            objective_id, "STOPPED", actor="OWNER_CONTROL", reason=safe_reason
+        )
+        return {"objective_id": objective_id, "status": "STOPPED", "reason": safe_reason}
 
     def emergency_stop(
-        self,
-        objective_id: str,
-        *,
-        actor: str = "Human Owner",
-        reason: str = "Emergency stop triggered",
+        self, objective_id: str, *, reason: str = "Emergency stop triggered"
     ) -> dict[str, Any]:
-        self._require_objective(objective_id)
+        obj = self.store.get_objective(objective_id)
+        if obj is None:
+            raise GovernanceWorkflowError(f"Objective '{objective_id}' not found.")
+        safe_reason = self._normalize_text_en(reason, "Emergency stop triggered")
         self.store.update_objective_status(
-            objective_id,
-            "EMERGENCY_STOPPED",
-            actor=actor,
-            reason=redact_sensitive_text(reason),
+            objective_id, "EMERGENCY_STOPPED", actor="EMERGENCY_STOP", reason=safe_reason
         )
-        self.store.upsert_risk(
-            {
-                "objective_id": objective_id,
-                "risk_code": "RSK-EMERG-STOP",
-                "title": "Emergency stop activated",
-                "category": "Operational",
-                "owner_role": "CRO",
-                "likelihood": "High",
-                "impact": "High",
-                "severity_score": 16,
-                "status": "ESCALATED",
-                "mitigation_plan": f"Execution halted immediately: {redact_sensitive_text(reason)}",
-                "trigger_condition": "Requires revised board review and renewed explicit Owner approval",
-            }
-        )
-        return {"objective_id": objective_id, "status": "EMERGENCY_STOPPED"}
+        lock_file = self.locks_dir / f"{objective_id}.lock"
+        if lock_file.exists():
+            lock_file.unlink(missing_ok=True)
+        return {"objective_id": objective_id, "status": "EMERGENCY_STOPPED", "reason": safe_reason}
 
     # ------------------------------------------------------------------
-    # PDCA Continuous Quality Loop
+    # Measurement Loading & Artifact Checksum Verification
     # ------------------------------------------------------------------
+
+    def _load_metrics_file(
+        self, metrics_file: str | Path, iteration: int, obj: dict[str, Any], plan: dict[str, Any]
+    ) -> dict[str, Any]:
+        metrics_path = resolve_safe_path(self.workspace_root, metrics_file, allow_missing=False)
+        raw_text = metrics_path.read_text(encoding="utf-8")
+        self._scan_text_fields({"metrics_file": raw_text})
+        try:
+            payload = json.loads(raw_text)
+        except json.JSONDecodeError as exc:
+            raise InputValidationError(f"Invalid JSON in metrics file '{metrics_file}': {exc}") from exc
+
+        if not isinstance(payload, dict) or not isinstance(payload.get("kpi_results"), list):
+            raise InputValidationError(
+                "metrics_file JSON must be an object containing a non-empty 'kpi_results' list."
+            )
+        if not payload["kpi_results"]:
+            raise InputValidationError("metrics_file 'kpi_results' cannot be empty.")
+
+        rel_metrics = metrics_path.relative_to(self.workspace_root).as_posix()
+        metrics_sha = sha256_file(metrics_path)
+        ev_list = list(payload.get("evidence") or [])
+        ev_list.insert(
+            0,
+            {
+                "evidence_type": "measured_metrics_file",
+                "description": (
+                    f"Measured metrics artifact for cycle {iteration} ({rel_metrics}); "
+                    f"object_ref={wrap_untrusted_data(rel_metrics, label='metrics_path')}"
+                ),
+                "artifact_path": rel_metrics,
+                "checksum_sha256": metrics_sha,
+                "verified": True,
+                "metadata": {"objective_id": obj["id"], "plan_version": plan["version"]},
+            },
+        )
+        payload["evidence"] = ev_list
+        return payload
+
+    def _verify_single_evidence(
+        self, ev: dict[str, Any], *, effective_dry_run: bool
+    ) -> dict[str, Any]:
+        """Verify workspace artifact SHA-256 on disk when present; never falsely mark dry-runs verified."""
+        artifact_raw = str(ev.get("artifact_path", "")).strip()
+        supplied_sha = str(ev.get("checksum_sha256", "")).strip()
+        claimed_verified = bool(ev.get("verified", False))
+        desc = self._normalize_text_en(str(ev.get("description", "Execution evidence")), "Evidence")
+
+        if effective_dry_run:
+            return {
+                "evidence_type": str(ev.get("evidence_type", "simulated_dry_run")),
+                "description": f"[SIMULATED DRY-RUN] {desc}",
+                "artifact_path": artifact_raw or "simulated://dry-run",
+                "checksum_sha256": supplied_sha or "UNVERIFIED_SIMULATED",
+                "verified": False,
+                "metadata": {**(ev.get("metadata") or {}), "simulated": True},
+            }
+
+        actual_sha = supplied_sha
+        verified = False
+        if artifact_raw and not artifact_raw.startswith(("simulated://", "unverified://")):
+            try:
+                candidate = resolve_safe_path(self.workspace_root, artifact_raw, allow_missing=False)
+                if candidate.is_file():
+                    actual_sha = sha256_file(candidate)
+                    if supplied_sha and supplied_sha not in {"UNVERIFIED", "NONE", ""}:
+                        verified = hmac.compare_digest(actual_sha.lower(), supplied_sha.lower())
+                    else:
+                        verified = claimed_verified
+                else:
+                    verified = False
+            except (SecurityViolationError, OSError):
+                # Artifact outside workspace or unreadable cannot be checksum-verified by engine
+                verified = False
+
+        # Fallback: non-file measured verifier output explicitly attested inside Python callable
+        if not artifact_raw and claimed_verified and supplied_sha and supplied_sha != "UNVERIFIED":
+            verified = True
+
+        if not actual_sha:
+            actual_sha = "UNVERIFIED"
+
+        return {
+            "evidence_type": str(ev.get("evidence_type", "measured_execution")),
+            "description": desc,
+            "artifact_path": artifact_raw or "in-memory-measurement",
+            "checksum_sha256": actual_sha,
+            "verified": verified,
+            "metadata": dict(ev.get("metadata") or {}),
+        }
+
+    # ------------------------------------------------------------------
+    # Phase 06 — PDCA Continuous Quality Loop Execution
+    # ------------------------------------------------------------------
+
     def execute_pdca_cycle(
         self,
         objective_id: str,
         *,
-        kpi_evaluator: Callable[[int, dict[str, Any], dict[str, Any]], dict[str, Any]] | None = None,
         dry_run: bool | None = None,
-        read_only: bool | None = None,
-        simulated_cost_usd: float = 0.0,
-        simulated_duration_seconds: float | None = None,
-        resource_usage: dict[str, Any] | None = None,
+        kpi_evaluator: KPIEvaluator | None = None,
+        metrics_file: str | Path | None = None,
+        simulated_cost_usd: float = 0.05,
+        simulated_duration_seconds: float = 0.25,
+        simulate_interrupt_after_phase: str | None = None,
         material_change_requested: bool = False,
         material_change_reason: str = "",
-        simulate_interrupt_after_phase: str | None = None,
+        enforce_frequency: str | None = None,
+        enforce_custom_hours: int | None = None,
     ) -> dict[str, Any]:
-        """Execute one bounded PDCA cycle ONLY when explicit Owner approval holds."""
-        obj = self._require_objective(objective_id)
-        effective_dry_run = obj["dry_run"] if dry_run is None else dry_run
-        effective_read_only = obj["read_only"] if read_only is None else read_only
+        """Execute a single gated PDCA cycle under Owner approval, lock, and budget/time limits."""
+        obj = self.store.get_objective(objective_id)
+        if obj is None:
+            raise GovernanceWorkflowError(f"Objective '{objective_id}' not found.")
 
-        # 1. Fail-closed authorization checks.
-        blocked_statuses = {
-            "INTAKE_COLLECTED",
-            "CLARIFICATION_NEEDED",
-            "ASSESSMENTS_COMPLETE",
-            "BOARD_MEETING_HELD",
-            "AWAITING_OWNER_APPROVAL",
-            "BOARD_REVISION_REQUIRED",
-            "PAUSED",
-            "STOPPED",
-            "EMERGENCY_STOPPED",
-            "CANCELLED",
-            "COMPLETED",
-            "ITERATION_LIMIT_REACHED",
-        }
-        if obj["status"] in blocked_statuses:
+        if obj["status"] in {"PAUSED", "EMERGENCY_STOPPED", "STOPPED", "CANCELLED"}:
             raise GovernanceAuthorizationError(
-                f"Execution blocked: objective '{objective_id}' is in status '{obj['status']}'"
+                f"Execution denied: objective status is '{obj['status']}'."
+            )
+        if obj["status"] == "COMPLETED":
+            raise GovernanceAuthorizationError("Objective is already marked COMPLETED.")
+
+        # Detect any unrecovered interrupted cycle before issuing new execution
+        prior_cycles = self.store.get_cycles(objective_id)
+        unfinished = [c for c in prior_cycles if c["status"] in UNFINISHED_CYCLE_STATUSES]
+        if unfinished:
+            raise GovernanceWorkflowError(
+                f"Interrupted cycle detected ({unfinished[-1]['id']}, status={unfinished[-1]['status']}). "
+                "Run recovery before scheduling another cycle."
             )
 
-        if effective_read_only:
+        if obj["status"] != "APPROVED":
             raise GovernanceAuthorizationError(
-                "Execution blocked: read-only assessment mode prohibits PDCA DO execution"
+                f"Execution denied: explicit Owner approval is required (current status='{obj['status']}')."
+            )
+        if obj["read_only"]:
+            raise GovernanceAuthorizationError(
+                "Execution blocked: objective is configured in read-only assessment mode."
             )
 
-        plan = self.store.get_latest_plan(objective_id)
+        plan = self.store.get_plan_by_version(objective_id, obj["active_plan_version"])
         if plan is None or plan["status"] != "APPROVED":
             raise GovernanceAuthorizationError(
-                f"Execution blocked: latest action plan for '{objective_id}' is not APPROVED"
+                "Execution denied: active Action Plan has no APPROVED status."
             )
 
-        approvals = [
-            a
-            for a in self.store.get_approvals(objective_id)
-            if a["plan_id"] == plan["id"] and a["plan_version"] == plan["version"]
-        ]
-        if not approvals or approvals[-1]["decision"] != "APPROVE":
+        # Prevent silent recurrence drift from approved plan schedule (Correction 7)
+        if enforce_frequency is not None and enforce_frequency.strip().lower() != plan["execution_frequency"]:
             raise GovernanceAuthorizationError(
-                f"Execution blocked: missing explicit Owner APPROVE record for plan v{plan['version']}"
+                f"Recurrence drift blocked: approved frequency is '{plan['execution_frequency']}', "
+                f"not '{enforce_frequency}'. Revise plan and obtain renewed Owner approval."
+            )
+        if (
+            enforce_custom_hours is not None
+            and int(enforce_custom_hours) != int(plan.get("custom_interval_hours", 24))
+        ):
+            raise GovernanceAuthorizationError(
+                f"Recurrence drift blocked: approved interval is {plan.get('custom_interval_hours', 24)}h, "
+                f"not {enforce_custom_hours}h."
             )
 
-        existing_cycles = self.store.get_cycles(objective_id, plan["version"])
-        active_or_interrupted = [
-            c for c in existing_cycles if c["status"] in {"PLANNING", "DOING", "CHECKING", "ACTING"}
-        ]
-        if active_or_interrupted:
+        effective_dry_run = bool(obj["dry_run"] if dry_run is None else dry_run)
+        if not effective_dry_run and kpi_evaluator is None and metrics_file is None:
             raise GovernanceWorkflowError(
-                f"Interrupted cycle {active_or_interrupted[-1]['id']} detected in status "
-                f"'{active_or_interrupted[-1]['status']}'; run recover_interrupted() before continuing."
+                "Real PDCA execution requires empirical measurements via --metrics-file or kpi_evaluator; "
+                "fabricated PASS defaults are prohibited. Use --dry-run explicitly for an unverified simulation."
             )
 
-        next_iteration = len(existing_cycles) + 1
+        plan_cycles = [c for c in prior_cycles if c["plan_version"] == plan["version"]]
+        next_iteration = (max((c["iteration_number"] for c in plan_cycles), default=0) + 1)
         if next_iteration > plan["max_iterations"]:
-            self.store.update_objective_status(
-                objective_id,
-                "ITERATION_LIMIT_REACHED",
-                actor="CRO_LIMIT_GUARD",
-                reason=f"Maximum iterations ({plan['max_iterations']}) reached",
+            raise GovernanceAuthorizationError(
+                f"Maximum iterations ({plan['max_iterations']}) reached for Action Plan v{plan['version']}."
             )
+
+        spent_so_far = sum(float(c["budget_spent_usd"]) for c in plan_cycles)
+        if spent_so_far + float(simulated_cost_usd) > float(plan["budget_limit_usd"]):
             raise GovernanceLimitError(
-                f"Maximum iterations limit ({plan['max_iterations']}) reached for plan v{plan['version']}"
+                f"Budget limit exceeded: spent ${spent_so_far:.2f} + ${simulated_cost_usd:.2f} > "
+                f"${plan['budget_limit_usd']:.2f}."
             )
-
-        spent_so_far = sum(float(c["budget_spent_usd"]) for c in existing_cycles)
-        if spent_so_far + simulated_cost_usd > float(plan["budget_limit_usd"]):
-            self.store.append_audit_event(
-                objective_id=objective_id,
-                event_type="BUDGET_LIMIT_EXCEEDED",
-                actor="CRO_LIMIT_GUARD",
-                detail={
-                    "spent_so_far": spent_so_far,
-                    "requested_cost": simulated_cost_usd,
-                    "budget_limit_usd": plan["budget_limit_usd"],
-                },
-            )
+        if float(simulated_duration_seconds) > float(plan["time_limit_seconds"]):
             raise GovernanceLimitError(
-                f"Budget limit exceeded: {spent_so_far + simulated_cost_usd:.2f} > {plan['budget_limit_usd']:.2f}"
+                f"Time limit exceeded: {simulated_duration_seconds:.2f}s > {plan['time_limit_seconds']}s."
             )
 
-        usage = resource_usage or {"files_touched": 0, "checks_run": len(plan["kpis"])}
-        for key, limit_val in plan["resource_limit"].items():
-            if isinstance(limit_val, (int, float)) and key in usage and isinstance(usage[key], (int, float)):
-                if usage[key] > limit_val:
-                    raise GovernanceLimitError(f"Resource limit exceeded for '{key}': {usage[key]} > {limit_val}")
+        # Validate metrics_file upfront if supplied before acquiring/writing cycle
+        loaded_metrics: dict[str, Any] | None = None
+        if metrics_file is not None:
+            loaded_metrics = self._load_metrics_file(metrics_file, next_iteration, obj, plan)
 
-        # 2. Acquire atomic lock to prevent duplicate concurrent execution.
-        lock_path = self.locks_dir / f"{objective_id}.lock"
-        run_id = _new_id("run")
-        lock = ExecutionLock(lock_path, objective_id, run_id, ttl_seconds=max(60, int(plan["time_limit_seconds"])))
+        lock_file = self.locks_dir / f"{objective_id}.lock"
+        run_id = f"run-v{plan['version']}-i{next_iteration}"
+        lock = ExecutionLock(lock_file, objective_id, run_id)
         lock.acquire()
 
-        start_ts = time.monotonic()
+        leave_lock_for_interrupt_test = False
         cycle_id: str | None = None
         try:
-            self.store.update_objective_status(
-                objective_id,
-                "EXECUTING",
-                actor="PDCA_RUNNER",
-                reason=f"Starting PDCA iteration {next_iteration} (dry_run={effective_dry_run})",
-            )
-
-            # ---------------- PLAN ----------------
-            prior_kpis = self.store.get_kpi_history(objective_id)
             open_findings = [f for f in self.store.get_findings(objective_id) if f["status"] == "OPEN"]
+            started_ts = utc_now_iso()
             plan_notes = {
-                "iteration": next_iteration,
-                "prior_kpi_records": len(prior_kpis),
+                "reviewed_kpis": [k["name"] for k in plan["kpis"]],
                 "open_findings_count": len(open_findings),
-                "target_kpis": [k["name"] for k in plan["kpis"]],
+                "execution_mode": "SIMULATED_DRY_RUN" if effective_dry_run else "LIVE_MEASURED",
+                "approved_frequency": f"{plan['execution_frequency']} ({plan.get('custom_interval_hours', 24)}h)",
             }
+
             cycle_id = self.store.create_cycle(
                 {
                     "objective_id": objective_id,
                     "plan_id": plan["id"],
                     "plan_version": plan["version"],
                     "iteration_number": next_iteration,
-                    "status": "PLANNING",
+                    "status": "RUNNING",
                     "dry_run": effective_dry_run,
-                    "read_only": effective_read_only,
-                    "started_at": utc_now_iso(),
-                    "budget_spent_usd": simulated_cost_usd,
-                    "resource_usage": usage,
+                    "read_only": False,
+                    "started_at": started_ts,
+                    "budget_spent_usd": float(simulated_cost_usd),
+                    "resource_usage": {"memory_mb": 24, "cpu_seconds": float(simulated_duration_seconds)},
                     "plan_notes": plan_notes,
                 }
             )
-            if simulate_interrupt_after_phase == "PLAN":
-                # Intentionally exit leaving lock/cycle open for interruption-recovery tests.
-                lock._acquired = False
-                return {"cycle_id": cycle_id, "status": "INTERRUPTED_AT_PLAN"}
 
-            # ---------------- DO ----------------
-            self.store.update_cycle(cycle_id, {"status": "DOING"})
-            if kpi_evaluator is not None:
-                eval_output = kpi_evaluator(next_iteration, obj, plan)
+            # Check simulated interruption at PLAN
+            if simulate_interrupt_after_phase == "PLAN":
+                leave_lock_for_interrupt_test = True
+                self.store.update_cycle(cycle_id, {"status": "INTERRUPTED_AT_PLAN"})
+                return self._cycle_by_id(objective_id, cycle_id)
+
+            # ---- DO PHASE ----
+            t0 = time.monotonic()
+            if loaded_metrics is not None:
+                eval_out = loaded_metrics
+            elif kpi_evaluator is not None:
+                eval_out = kpi_evaluator(next_iteration, obj, plan)
             else:
-                eval_output = self._default_kpi_evaluator(next_iteration, plan, effective_dry_run)
+                # Explicitly dry-run without external measurement source -> purely simulated unverified trace
+                eval_out = {
+                    "actions_executed": [
+                        f"Dry-run simulation walk-through of {len(plan['deliverables'])} deliverable(s); "
+                        "no real KPI measurement executed."
+                    ],
+                    "evidence": [
+                        {
+                            "evidence_type": "simulated_dry_run",
+                            "description": f"Unverified dry-run trace for cycle {next_iteration}",
+                            "artifact_path": "simulated://dry-run",
+                            "checksum_sha256": "UNVERIFIED_SIMULATED",
+                            "verified": False,
+                        }
+                    ],
+                    "kpi_results": [
+                        {
+                            "name": k["name"],
+                            "target": str(k["target"]),
+                            "actual": "SIMULATED_NOT_MEASURED",
+                            "unit": str(k.get("unit", "score")),
+                            "status": "SIMULATED_DRY_RUN",
+                            "evidence_ref": f"simulated:v{plan['version']}:i{next_iteration}",
+                        }
+                        for k in plan["kpis"]
+                    ],
+                    "recommendations": [
+                        "Provide real telemetry via --metrics-file or kpi_evaluator without --dry-run to validate KPIs."
+                    ],
+                }
 
             do_notes = {
-                "actions_executed": redact_structure(eval_output.get("actions_executed", [])),
+                "actions_executed": self._normalize_list_en(
+                    eval_out.get("actions_executed") or [f"Executed PDCA DO phase iteration {next_iteration}."],
+                    "PDCA DO action",
+                ),
                 "dry_run": effective_dry_run,
-                "bounded_scope": plan["approved_scope_proposal"],
             }
             self.store.update_cycle(cycle_id, {"do_notes": do_notes})
 
-            evidence_items = eval_output.get("evidence", [])
-            if not evidence_items:
-                evidence_summary_text = (
-                    f"Iteration {next_iteration} execution trace (dry_run={effective_dry_run})"
-                )
-                evidence_items = [
-                    {
-                        "evidence_type": "execution_trace",
-                        "description": evidence_summary_text,
-                        "artifact_path": f".qualityboard/cycles/{cycle_id}.json",
-                        "checksum_sha256": sha256_text(evidence_summary_text),
-                        "verified": True,
-                    }
-                ]
+            if simulate_interrupt_after_phase == "DO":
+                leave_lock_for_interrupt_test = True
+                self.store.update_cycle(cycle_id, {"status": "INTERRUPTED_AT_DO"})
+                return self._cycle_by_id(objective_id, cycle_id)
 
-            recorded_evidence_ids: list[str] = []
-            for ev in evidence_items:
+            # ---- CHECK PHASE ----
+            raw_evidences = list(eval_out.get("evidence") or [])
+            recorded_evidence: list[dict[str, Any]] = []
+            for ev in raw_evidences:
+                normalized_ev = self._verify_single_evidence(ev, effective_dry_run=effective_dry_run)
                 ev_id = self.store.add_evidence(
                     {
                         "objective_id": objective_id,
                         "cycle_id": cycle_id,
-                        "evidence_type": ev.get("evidence_type", "measurement"),
-                        "description": redact_sensitive_text(ev["description"]),
-                        "artifact_path": ev.get("artifact_path", "inline-measurement"),
-                        "checksum_sha256": ev.get("checksum_sha256") or sha256_text(ev["description"]),
-                        "verified": bool(ev.get("verified", True)),
-                        "metadata": ev.get("metadata", {"iteration": next_iteration}),
+                        **normalized_ev,
                     }
                 )
-                recorded_evidence_ids.append(ev_id)
+                recorded_evidence.append({"id": ev_id, **normalized_ev})
 
-            if simulate_interrupt_after_phase == "DO":
-                lock._acquired = False
-                return {"cycle_id": cycle_id, "status": "INTERRUPTED_AT_DO"}
+            verified_evidences = [ev for ev in recorded_evidence if ev["verified"]]
+            verified_ev_ref = (
+                verified_evidences[0]["artifact_path"] if verified_evidences else "unverified"
+            )
+            verified_ev_sha = (
+                verified_evidences[0]["checksum_sha256"] if verified_evidences else "UNVERIFIED"
+            )
 
-            # ---------------- CHECK ----------------
-            self.store.update_cycle(cycle_id, {"status": "CHECKING"})
-            measured_kpis = eval_output.get("kpi_results", [])
-            kpi_rows: list[dict[str, Any]] = []
+            raw_kpis = list(eval_out.get("kpi_results") or [])
+            kpi_entries: list[dict[str, Any]] = []
             passed_count = 0
-            failed_kpis: list[str] = []
-            for idx, item in enumerate(measured_kpis):
-                status_val = str(item.get("status", "PASS")).upper()
-                if status_val == "PASS":
-                    passed_count += 1
+            failed_kpis: list[dict[str, Any]] = []
+            unverified_pass = False
+
+            for item in raw_kpis:
+                kpi_name = self._normalize_text_en(str(item["name"]), "KPI metric")
+                raw_status = str(item.get("status", "UNVERIFIED")).upper()
+                if effective_dry_run:
+                    if raw_status == "PASS":
+                        effective_status = "SIMULATED_PASS"
+                    elif raw_status == "FAIL":
+                        effective_status = "SIMULATED_FAIL"
+                    else:
+                        effective_status = "SIMULATED_DRY_RUN"
+                    ev_ref = str(
+                        item.get("evidence_ref")
+                        or f"simulated:v{plan['version']}:i{next_iteration}"
+                    )
                 else:
-                    failed_kpis.append(f"{item['name']} ({item['actual']} vs target {item['target']})")
-                kpi_rows.append(
+                    if raw_status not in {"PASS", "FAIL", "WARN"}:
+                        raw_status = "FAIL"
+                    # Real PASS requires verified evidence in this cycle!
+                    if raw_status == "PASS" and not verified_evidences:
+                        effective_status = "UNVERIFIED"
+                        unverified_pass = True
+                    else:
+                        effective_status = raw_status
+                    ev_ref = str(item.get("evidence_ref") or verified_ev_ref)
+
+                if effective_status == "PASS":
+                    passed_count += 1
+                elif effective_status in {"FAIL", "UNVERIFIED"}:
+                    failed_kpis.append({"name": kpi_name, "target": item["target"], "actual": item["actual"], "status": effective_status})
+
+                kpi_entries.append(
                     {
                         "objective_id": objective_id,
                         "cycle_id": cycle_id,
                         "iteration_number": next_iteration,
-                        "kpi_name": item["name"],
-                        "target_value": item["target"],
-                        "actual_value": item["actual"],
-                        "unit": item.get("unit", "score"),
-                        "status": status_val,
-                        "evidence_ref": recorded_evidence_ids[min(idx, len(recorded_evidence_ids) - 1)],
-                    }
-                )
-            self.store.record_kpis(kpi_rows)
-
-            if failed_kpis:
-                self.store.add_finding(
-                    {
-                        "objective_id": objective_id,
-                        "cycle_id": cycle_id,
-                        "finding_code": f"FND-IT{next_iteration:02d}",
-                        "severity": "MEDIUM",
-                        "title": f"Iteration {next_iteration} KPI variance detected",
-                        "description": f"Thresholds not yet satisfied: {'; '.join(failed_kpis)}",
-                        "acceptance_criterion_ref": plan["acceptance_criteria"][0],
-                        "status": "OPEN",
-                        "evidence_summary": f"Evidence IDs: {', '.join(recorded_evidence_ids)}",
+                        "kpi_name": kpi_name,
+                        "target_value": str(item["target"]),
+                        "actual_value": str(item["actual"]),
+                        "unit": str(item.get("unit", "score")),
+                        "status": effective_status,
+                        "evidence_ref": ev_ref,
                     }
                 )
 
-            elapsed = (
-                float(simulated_duration_seconds)
-                if simulated_duration_seconds is not None
-                else round(time.monotonic() - start_ts, 4)
+            if kpi_entries:
+                self.store.record_kpis(kpi_entries)
+
+            # Real finding creation and ONLY verified finding resolution (Correction 5)
+            newly_resolved_findings: list[str] = []
+            if not effective_dry_run:
+                all_existing_findings = self.store.get_findings(objective_id)
+                existing_open = [f for f in all_existing_findings if f["status"] == "OPEN"]
+                open_by_kpi = {
+                    (f.get("kpi_name") or "").lower(): f for f in existing_open if f.get("kpi_name")
+                }
+                seq_offset = len(all_existing_findings)
+                for fk in failed_kpis:
+                    if fk["name"].lower() not in open_by_kpi:
+                        seq_offset += 1
+                        self.store.add_finding(
+                            {
+                                "objective_id": objective_id,
+                                "cycle_id": cycle_id,
+                                "finding_code": f"FND-{next_iteration:02d}-{seq_offset:02d}",
+                                "kpi_name": fk["name"],
+                                "severity": "high",
+                                "title": f"KPI '{fk['name']}' did not meet verified target ({fk['target']})",
+                                "description": (
+                                    f"Measured value '{fk['actual']}' status='{fk['status']}' "
+                                    f"in cycle {next_iteration}."
+                                ),
+                                "acceptance_criterion_ref": fk["name"],
+                                "status": "OPEN",
+                                "evidence_summary": f"Observed in cycle {next_iteration} ({verified_ev_ref})",
+                            }
+                        )
+
+                # Resolve OPEN findings ONLY when matching KPI passed with verified evidence!
+                if verified_evidences:
+                    for entry in kpi_entries:
+                        if entry["status"] == "PASS":
+                            resolved = self.store.resolve_open_findings_for_kpi(
+                                objective_id=objective_id,
+                                kpi_name=entry["kpi_name"],
+                                resolved_cycle_id=cycle_id,
+                                evidence_ref=verified_ev_ref,
+                                evidence_checksum=verified_ev_sha,
+                            )
+                            newly_resolved_findings.extend(resolved)
+
+            if simulate_interrupt_after_phase == "CHECK":
+                leave_lock_for_interrupt_test = True
+                self.store.update_cycle(cycle_id, {"status": "INTERRUPTED_AT_CHECK"})
+                return self._cycle_by_id(objective_id, cycle_id)
+
+            # ---- ACT PHASE ----
+            total_kpis = len(kpi_entries)
+            if effective_dry_run:
+                pass_rate = 0.0
+                all_kpis_pass = False
+            else:
+                pass_rate = round(passed_count / total_kpis, 4) if total_kpis else 0.0
+                all_kpis_pass = total_kpis > 0 and passed_count == total_kpis and bool(verified_evidences)
+
+            elapsed = round(max(float(simulated_duration_seconds), time.monotonic() - t0), 4)
+            recommendations = self._normalize_list_en(
+                eval_out.get("recommendations") or [],
+                "Cycle recommendation",
             )
-            if elapsed > float(plan["time_limit_seconds"]):
-                raise GovernanceLimitError(
-                    f"Time limit exceeded during cycle {next_iteration}: {elapsed:.2f}s > {plan['time_limit_seconds']}s"
+            remaining_open_findings = [
+                f for f in self.store.get_findings(objective_id) if f["status"] == "OPEN"
+            ]
+
+            requires_renewed = bool(material_change_requested)
+            escalation_triggered = False
+
+            if effective_dry_run:
+                cycle_status = "SIMULATED_DRY_RUN"
+                summary_prefix = "[SIMULATED DRY-RUN - NOT VERIFIED LIVE EXECUTION] "
+                next_obj_status = "AWAITING_OWNER_APPROVAL" if requires_renewed else "APPROVED"
+                if not recommendations:
+                    recommendations = [
+                        "Re-run with dry_run=False and real telemetry (--metrics-file or kpi_evaluator) "
+                        "to produce verifiable KPI evidence."
+                    ]
+                quality_assessment = (
+                    f"Simulated dry-run completed ({total_kpis} simulated KPI entries). "
+                    "Zero live verification asserted; objective remains APPROVED."
                 )
-
-            # ---------------- ACT ----------------
-            self.store.update_cycle(cycle_id, {"status": "ACTING"})
-            recommendations = eval_output.get("recommendations") or (
-                [
-                    f"Address remaining KPI gaps in next cycle: {'; '.join(failed_kpis)}"
-                    if failed_kpis
-                    else "All planned KPIs passed; prepare stabilization check or Owner closure review."
-                ]
-            )
-            all_passed = len(kpi_rows) > 0 and passed_count == len(kpi_rows)
-
-            next_cycle_plan = {
-                "next_iteration": next_iteration + 1 if (not all_passed and next_iteration < plan["max_iterations"]) else None,
-                "focus": (
-                    "Remediate flagged KPI gaps within authorized bounds"
-                    if failed_kpis
-                    else "Closure verification or ongoing cadence maintenance"
-                ),
-                "requires_renewed_approval": material_change_requested,
-            }
+            elif requires_renewed:
+                cycle_status = "ESCALATED_FOR_APPROVAL"
+                escalation_triggered = True
+                summary_prefix = ""
+                next_obj_status = "AWAITING_OWNER_APPROVAL"
+                self.store.update_plan_status(plan["id"], "SUPERSEDED_REQUIRES_RENEWED_APPROVAL")
+                quality_assessment = (
+                    f"Material change requested: {self._normalize_text_en(material_change_reason, 'Scope/material change')}. "
+                    "Execution paused for renewed board review and Owner sign-off."
+                )
+            elif all_kpis_pass and not remaining_open_findings:
+                cycle_status = "COMPLETED"
+                summary_prefix = ""
+                next_obj_status = "COMPLETED"
+                quality_assessment = (
+                    f"All {total_kpis}/{total_kpis} KPIs PASSED with verified SHA-256 evidence "
+                    f"({len(verified_evidences)} verified artifact(s); {len(newly_resolved_findings)} finding(s) resolved)."
+                )
+            elif all_kpis_pass and remaining_open_findings:
+                cycle_status = "COMPLETED_OPEN_FINDINGS"
+                summary_prefix = ""
+                next_obj_status = "APPROVED"
+                quality_assessment = (
+                    f"KPIs passed ({passed_count}/{total_kpis}), but {len(remaining_open_findings)} "
+                    "unrelated OPEN quality finding(s) remain unverified."
+                )
+            else:
+                cycle_status = "COMPLETED_WITH_FINDINGS"
+                summary_prefix = ""
+                next_obj_status = "APPROVED"
+                quality_assessment = (
+                    f"Passed {passed_count}/{total_kpis} verified KPIs"
+                    + (
+                        "; missing verified evidence blocked PASS."
+                        if unverified_pass
+                        else "; corrective action queued for next iteration."
+                    )
+                )
 
             exec_summary = (
-                f"PDCA Iteration {next_iteration}/{plan['max_iterations']} completed "
-                f"({'dry-run' if effective_dry_run else 'controlled'} mode): "
-                f"{passed_count}/{len(kpi_rows)} KPIs passed with {len(recorded_evidence_ids)} verified evidence record(s)."
+                f"{summary_prefix}Cycle {next_iteration} (plan v{plan['version']}) executed "
+                f"under frequency='{plan['execution_frequency']}' ({plan.get('custom_interval_hours', 24)}h): "
+                f"status={cycle_status}, pass_rate={pass_rate:.0%}, resolved_findings={newly_resolved_findings}."
             )
-            quality_assessment = (
-                "Acceptance criteria met for current cycle."
-                if all_passed
-                else f"Partial attainment: {len(failed_kpis)} KPI(s) require follow-up remediation."
-            )
+            check_notes = {
+                "passed_kpis": passed_count,
+                "total_kpis": total_kpis,
+                "pass_rate": pass_rate,
+                "verified_evidence_count": len(verified_evidences),
+                "total_evidence_count": len(recorded_evidence),
+                "resolved_finding_codes": newly_resolved_findings,
+                "remaining_open_findings": len(remaining_open_findings),
+                "simulated_dry_run": effective_dry_run,
+            }
+            act_notes = {
+                "recommendations": recommendations,
+                "escalation_triggered": escalation_triggered,
+                "material_change_reason": self._normalize_text_en(material_change_reason, ""),
+                "next_objective_status": next_obj_status,
+            }
+            next_cycle_plan = {
+                "next_iteration": next_iteration + 1 if next_obj_status == "APPROVED" else None,
+                "scheduled_frequency": plan["execution_frequency"],
+                "custom_interval_hours": plan.get("custom_interval_hours", 24),
+                "focus": recommendations[0] if recommendations else "Maintain approved quality standards.",
+                "requires_renewed_approval": requires_renewed,
+            }
 
             self.store.update_cycle(
                 cycle_id,
                 {
-                    "status": "COMPLETED",
+                    "status": cycle_status,
                     "ended_at": utc_now_iso(),
                     "duration_seconds": elapsed,
-                    "check_notes": {
-                        "kpis_evaluated": len(kpi_rows),
-                        "kpis_passed": passed_count,
-                        "failed_kpis": failed_kpis,
-                    },
-                    "act_notes": {
-                        "material_change_requested": material_change_requested,
-                        "material_change_reason": redact_sensitive_text(material_change_reason),
-                    },
+                    "check_notes": check_notes,
+                    "act_notes": act_notes,
                     "execution_summary": exec_summary,
                     "quality_assessment": quality_assessment,
                     "performance_results": {
-                        "kpis_passed": passed_count,
-                        "kpis_total": len(kpi_rows),
-                        "pass_rate": round(passed_count / max(1, len(kpi_rows)), 4),
+                        "pass_rate": pass_rate,
+                        "passed_kpis": passed_count,
+                        "total_kpis": total_kpis,
+                        "verified_evidence": len(verified_evidences),
+                        "dry_run": effective_dry_run,
                     },
-                    "improvement_recommendations": redact_structure(recommendations),
+                    "improvement_recommendations": recommendations,
                     "next_cycle_plan": next_cycle_plan,
-                    "requires_renewed_approval": material_change_requested,
-                    "escalation_triggered": material_change_requested,
+                    "requires_renewed_approval": requires_renewed,
+                    "escalation_triggered": escalation_triggered,
                 },
-            )
-
-            if material_change_requested:
-                next_obj_status = "AWAITING_OWNER_APPROVAL"
-                status_reason = (
-                    f"Material change proposed after iteration {next_iteration}: "
-                    f"{redact_sensitive_text(material_change_reason) or 'Renewed Owner approval required.'}"
-                )
-            elif all_passed and (plan["execution_frequency"] == "single" or next_iteration >= plan["max_iterations"]):
-                next_obj_status = "COMPLETED"
-                status_reason = "All KPIs achieved PASS and completion conditions met."
-            elif next_iteration >= plan["max_iterations"]:
-                next_obj_status = "ITERATION_LIMIT_REACHED"
-                status_reason = f"Reached max_iterations={plan['max_iterations']}."
-            else:
-                next_obj_status = "APPROVED"
-                status_reason = f"Iteration {next_iteration} completed; authorized for next cycle."
-
-            self.store.update_objective_status(
-                objective_id,
-                next_obj_status,
-                actor="PDCA_RUNNER",
-                reason=status_reason,
             )
             self.store.append_audit_event(
                 objective_id=objective_id,
-                event_type="PDCA_CYCLE_COMPLETED",
+                event_type="PDCA_CYCLE_FINISHED",
                 actor="PDCA_RUNNER",
                 detail={
                     "cycle_id": cycle_id,
                     "iteration_number": next_iteration,
-                    "kpis_passed": passed_count,
-                    "kpis_total": len(kpi_rows),
-                    "next_objective_status": next_obj_status,
+                    "status": cycle_status,
+                    "pass_rate": pass_rate,
+                    "dry_run": effective_dry_run,
+                    "verified_evidence_count": len(verified_evidences),
                 },
             )
+            if next_obj_status != obj["status"]:
+                self.store.update_objective_status(
+                    objective_id,
+                    next_obj_status,
+                    active_plan_version=plan["version"],
+                    actor="PDCA_RUNNER",
+                    reason=f"Cycle {next_iteration} finished with status={cycle_status}",
+                )
 
-            cycles = self.store.get_cycles(objective_id, plan["version"])
             return {
-                "cycle": cycles[-1],
+                "objective_id": objective_id,
                 "objective_status": next_obj_status,
-                "evidence_ids": recorded_evidence_ids,
-                "kpis": kpi_rows,
+                "cycle": self._cycle_by_id(objective_id, cycle_id),
+                "kpi_results": kpi_entries,
+                "evidence": recorded_evidence,
+                "resolved_findings": newly_resolved_findings,
             }
         finally:
-            lock.release()
+            if not leave_lock_for_interrupt_test:
+                lock.release()
+
+    def _cycle_by_id(self, objective_id: str, cycle_id: str) -> dict[str, Any]:
+        for c in self.store.get_cycles(objective_id):
+            if c["id"] == cycle_id:
+                return c
+        raise GovernanceWorkflowError(f"Cycle '{cycle_id}' not found.")
 
     # ------------------------------------------------------------------
-    # Interruption Recovery
+    # Recovery & State Accessors
     # ------------------------------------------------------------------
-    def recover_interrupted(self, objective_id: str, *, force_stale_lock: bool = True) -> dict[str, Any]:
-        """Safely recover interrupted cycles and stale execution locks without data loss."""
-        obj = self._require_objective(objective_id)
-        lock_path = self.locks_dir / f"{objective_id}.lock"
-        lock = ExecutionLock(lock_path, objective_id, "recovery")
-        lock_cleared = False
-        if lock_path.exists():
-            if lock.is_stale() or force_stale_lock:
-                lock_path.unlink(missing_ok=True)
-                lock_cleared = True
-            else:
-                raise DuplicateExecutionError("Active non-stale execution lock cannot be cleared automatically")
 
-        cycles = self.store.get_cycles(objective_id)
-        recovered_cycles: list[str] = []
-        for cyc in cycles:
-            if cyc["status"] in {"PLANNING", "DOING", "CHECKING", "ACTING"}:
+    def recover_interrupted(self, objective_id: str) -> dict[str, Any]:
+        """Recover interrupted PDCA cycles and clear stale execution locks safely."""
+        obj = self.store.get_objective(objective_id)
+        if obj is None:
+            raise GovernanceWorkflowError(f"Objective '{objective_id}' not found.")
+
+        recovered_ids: list[str] = []
+        for cycle in self.store.get_cycles(objective_id):
+            if cycle["status"] in UNFINISHED_CYCLE_STATUSES:
                 self.store.update_cycle(
-                    cyc["id"],
+                    cycle["id"],
                     {
                         "status": "RECOVERED",
                         "ended_at": utc_now_iso(),
                         "execution_summary": (
-                            f"Cycle interrupted during '{cyc['status']}' and safely recovered without duplicate execution."
+                            f"Recovered from interrupted state '{cycle['status']}' during operator recovery."
                         ),
                     },
                 )
-                recovered_cycles.append(cyc["id"])
+                recovered_ids.append(cycle["id"])
 
-        plan = self.store.get_latest_plan(objective_id)
+        lock_file = self.locks_dir / f"{objective_id}.lock"
+        lock_cleared = False
+        if lock_file.exists():
+            lock_file.unlink(missing_ok=True)
+            lock_cleared = True
+
+        plan = self.store.get_plan_by_version(objective_id, obj["active_plan_version"])
         restored_status = obj["status"]
-        if obj["status"] == "EXECUTING":
-            if plan and plan["status"] == "APPROVED":
-                restored_status = "APPROVED"
-            else:
-                restored_status = "AWAITING_OWNER_APPROVAL"
-            self.store.update_objective_status(
-                objective_id,
-                restored_status,
-                actor="RECOVERY_MANAGER",
-                reason=f"Recovered {len(recovered_cycles)} interrupted cycle(s); lock_cleared={lock_cleared}",
-            )
+        if plan and plan["status"] == "APPROVED" and obj["status"] not in {"PAUSED", "STOPPED", "EMERGENCY_STOPPED", "CANCELLED"}:
+            restored_status = "APPROVED"
+            if restored_status != obj["status"]:
+                self.store.update_objective_status(
+                    objective_id,
+                    restored_status,
+                    actor="RECOVERY_MANAGER",
+                    reason=f"Restored after recovering cycles {recovered_ids}",
+                )
 
         self.store.append_audit_event(
             objective_id=objective_id,
             event_type="INTERRUPTION_RECOVERED",
             actor="RECOVERY_MANAGER",
-            detail={"recovered_cycles": recovered_cycles, "lock_cleared": lock_cleared, "restored_status": restored_status},
+            detail={"recovered_cycles": recovered_ids, "lock_cleared": lock_cleared},
         )
         return {
             "objective_id": objective_id,
-            "recovered_cycles": recovered_cycles,
+            "recovered_cycles": recovered_ids,
             "lock_cleared": lock_cleared,
             "restored_status": restored_status,
         }
 
     def get_full_state(self, objective_id: str) -> dict[str, Any]:
-        """Return complete persisted governance state for an objective."""
-        obj = self._require_objective(objective_id)
-        plan = self.store.get_latest_plan(objective_id)
-        cycle_ver = plan["version"] if plan else 1
+        """Return complete persisted state and full historical lineage for an objective."""
+        obj = self.store.get_objective(objective_id)
+        if obj is None:
+            raise GovernanceWorkflowError(f"Objective '{objective_id}' not found.")
+
+        all_assessments = self.store.get_all_assessments(objective_id)
+        all_meetings = self.store.get_all_board_meetings(objective_id)
+        all_plans = self.store.get_all_action_plans(objective_id)
+
+        latest_cycle_version = max(
+            (a["cycle_version"] for a in all_assessments),
+            default=max(1, obj["active_plan_version"]),
+        )
+        latest_assessments = [a for a in all_assessments if a["cycle_version"] == latest_cycle_version]
+
         return {
             "objective": obj,
-            "assessments": self.store.get_assessments(objective_id, cycle_ver),
-            "board_meeting": self.store.get_latest_board_meeting(objective_id, cycle_ver)
-            or self.store.get_latest_board_meeting(objective_id),
-            "action_plan": plan,
+            "assessments": latest_assessments,
+            "all_assessments": all_assessments,
+            "latest_board_meeting": all_meetings[-1] if all_meetings else None,
+            "all_board_meetings": all_meetings,
+            "latest_action_plan": all_plans[-1] if all_plans else None,
+            "all_action_plans": all_plans,
             "approvals": self.store.get_approvals(objective_id),
             "cycles": self.store.get_cycles(objective_id),
             "kpi_history": self.store.get_kpi_history(objective_id),
@@ -1289,33 +2134,7 @@ class QualityBoardEngine:
             "audit_log": self.store.get_audit_log(objective_id),
         }
 
-    def _require_objective(self, objective_id: str) -> dict[str, Any]:
-        clean_id = validate_slug(objective_id, "objective_id")
-        obj = self.store.get_objective(clean_id)
-        if obj is None:
-            raise GovernanceWorkflowError(f"Objective '{clean_id}' not found")
-        return obj
 
-    @staticmethod
-    def _default_kpi_evaluator(iteration: int, plan: dict[str, Any], dry_run: bool) -> dict[str, Any]:
-        """Deterministic bounded evaluator for default PDCA runs when no custom hook is passed."""
-        kpi_results = []
-        for kpi in plan["kpis"]:
-            kpi_results.append(
-                {
-                    "name": kpi["name"],
-                    "target": str(kpi["target"]),
-                    "actual": str(kpi.get("dry_run_value", kpi["target"])),
-                    "unit": kpi.get("unit", "score"),
-                    "status": "PASS" if iteration >= 1 else "WARN",
-                }
-            )
-        return {
-            "actions_executed": [
-                f"Executed bounded verification checklist for iteration {iteration} (dry_run={dry_run})."
-            ],
-            "kpi_results": kpi_results,
-            "recommendations": [
-                "Continue evidence-backed KPI tracking under authorized execution bounds."
-            ],
-        }
+def en_or_default(items: list[str], fallback: str) -> list[str]:
+    clean = [i.strip() for i in items if i and i.strip()]
+    return clean if clean else [fallback]

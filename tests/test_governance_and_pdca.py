@@ -272,8 +272,33 @@ def test_rejected_plan_handling_and_revision_workflow(tmp_path: Path) -> None:
     )
     assert plan_v2["version"] == 2
     engine.record_owner_decision(objective_id="reject-01", decision_input="APPROVE", rationale="v2 accepted")
-    res = engine.execute_pdca_cycle("reject-01")
+    # Real execution without measurement input raises GovernanceWorkflowError
+    with pytest.raises(GovernanceWorkflowError, match="empirical measurements"):
+        engine.execute_pdca_cycle("reject-01")
+
+    evidence_file = tmp_path / "coverage_report.txt"
+    evidence_file.write_text("Coverage verified: 97%\n", encoding="utf-8")
+    from scripts.security import sha256_file
+    ev_sha = sha256_file(evidence_file)
+
+    def v2_evaluator(_it: int, _obj: dict[str, Any], _plan: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "actions_executed": ["Measured pytest coverage on v2"],
+            "evidence": [
+                {
+                    "evidence_type": "coverage_report",
+                    "description": "Measured coverage report",
+                    "artifact_path": "coverage_report.txt",
+                    "checksum_sha256": ev_sha,
+                    "verified": True,
+                }
+            ],
+            "kpi_results": [{"name": "Coverage", "target": "95", "actual": "97", "unit": "%", "status": "PASS"}],
+        }
+
+    res = engine.execute_pdca_cycle("reject-01", kpi_evaluator=v2_evaluator)
     assert res["cycle"]["plan_version"] == 2
+    assert res["objective_status"] == "COMPLETED"
 
 
 def test_read_only_mode_blocks_execution(tmp_path: Path) -> None:
@@ -396,7 +421,7 @@ def test_full_cli_workflow_subprocess(tmp_path: Path) -> None:
         "--criterion",
         "CLI Pass Rate == 100%",
         "--max-iterations",
-        "1",
+        "2",
     )
     assert plan["version"] == 1
 
@@ -421,7 +446,48 @@ def test_full_cli_workflow_subprocess(tmp_path: Path) -> None:
     assert dec["decision"] == "APPROVE"
 
     cyc = run_cli("run-cycle", "--objective-id", "cli-obj-01", "--dry-run")
-    assert cyc["objective_status"] == "COMPLETED"
+    assert cyc["cycle"]["status"] == "SIMULATED_DRY_RUN"
+    assert cyc["objective_status"] == "APPROVED"
+    assert all(k["status"] == "SIMULATED_DRY_RUN" for k in cyc["kpi_results"])
+
+    # Live CLI execution without --metrics-file MUST be rejected cleanly
+    live_no_metrics = subprocess.run(
+        [sys.executable, cli, "--workspace", ws, "--json", "run-cycle", "--objective-id", "cli-obj-01", "--live"],
+        capture_output=True,
+        text=True,
+    )
+    assert live_no_metrics.returncode == 1
+    assert "GovernanceWorkflowError" in live_no_metrics.stderr
+
+    # Provide real workspace evidence & measured KPIs via --metrics-file
+    from scripts.security import sha256_file
+    ws_path = Path(ws)
+    ev_log = ws_path / "cli_verification.log"
+    ev_log.write_text("All CLI verification checks passed cleanly.\n", encoding="utf-8")
+    metrics_json = ws_path / "cli_metrics.json"
+    metrics_json.write_text(
+        json.dumps(
+            {
+                "actions_executed": ["Executed full CLI check suite."],
+                "evidence": [
+                    {
+                        "evidence_type": "verification_log",
+                        "description": "Verified CLI execution log",
+                        "artifact_path": "cli_verification.log",
+                        "checksum_sha256": sha256_file(ev_log),
+                        "verified": True,
+                    }
+                ],
+                "kpi_results": [
+                    {"name": "CLI Pass Rate", "target": "100", "actual": "100", "unit": "%", "status": "PASS"}
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    live_cyc = run_cli("run-cycle", "--objective-id", "cli-obj-01", "--live", "--metrics-file", "cli_metrics.json")
+    assert live_cyc["cycle"]["status"] == "COMPLETED"
+    assert live_cyc["objective_status"] == "COMPLETED"
 
 
 def test_duplicate_execution_prevention_and_interrupted_recovery(tmp_path: Path) -> None:
@@ -499,3 +565,272 @@ def test_all_ten_reports_generate_cleanly_with_cli_and_scheduler_guidance(tmp_pa
     )
     parsed = json.loads(proc.stdout)
     assert parsed["objective"]["id"] == "rep-01"
+
+
+def test_finding_auto_resolution_requires_verified_remediation_evidence(tmp_path: Path) -> None:
+    """Verify Correction 5: OPEN findings resolve ONLY when a non-dry-run cycle verifies matching passing KPI evidence."""
+    from scripts.security import sha256_file
+
+    engine = _create_approved_objective(tmp_path, "fnd-01", max_iterations=4, dry_run=False)
+
+    log1 = tmp_path / "run1.log"
+    log1.write_text("Failure run 1\n", encoding="utf-8")
+    sha1 = sha256_file(log1)
+
+    def fail_eval(_it: int, _obj: dict[str, Any], _plan: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "evidence": [{"description": "Run 1 log", "artifact_path": "run1.log", "checksum_sha256": sha1, "verified": True}],
+            "kpi_results": [{"name": "Test Pass Rate", "target": "100", "actual": "60", "unit": "%", "status": "FAIL"}],
+        }
+
+    engine.execute_pdca_cycle("fnd-01", kpi_evaluator=fail_eval)
+    open_findings = [f for f in engine.store.get_findings("fnd-01") if f["status"] == "OPEN"]
+    assert len(open_findings) == 1
+    assert open_findings[0]["kpi_name"] == "Test Pass Rate"
+
+    # Dry-run MUST NOT resolve OPEN findings even if evaluator reports PASS
+    def fake_pass_eval(_it: int, _obj: dict[str, Any], _plan: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "evidence": [{"description": "Dry run trace", "artifact_path": "run1.log", "checksum_sha256": sha1, "verified": True}],
+            "kpi_results": [{"name": "Test Pass Rate", "target": "100", "actual": "100", "unit": "%", "status": "PASS"}],
+        }
+
+    dry_res = engine.execute_pdca_cycle("fnd-01", dry_run=True, kpi_evaluator=fake_pass_eval)
+    assert dry_res["cycle"]["status"] == "SIMULATED_DRY_RUN"
+    assert [f for f in engine.store.get_findings("fnd-01") if f["status"] == "OPEN"]
+
+    # Live cycle with mismatched checksum MUST downgrade PASS to UNVERIFIED and keep finding OPEN
+    def bad_sha_eval(_it: int, _obj: dict[str, Any], _plan: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "evidence": [{"description": "Tampered sha", "artifact_path": "run1.log", "checksum_sha256": "0" * 64, "verified": True}],
+            "kpi_results": [{"name": "Test Pass Rate", "target": "100", "actual": "100", "unit": "%", "status": "PASS"}],
+        }
+
+    bad_res = engine.execute_pdca_cycle("fnd-01", dry_run=False, kpi_evaluator=bad_sha_eval)
+    assert bad_res["kpi_results"][0]["status"] == "UNVERIFIED"
+    assert len([f for f in engine.store.get_findings("fnd-01") if f["status"] == "OPEN"]) == 1
+
+    # Live cycle with genuine verified remediation evidence resolves the OPEN finding to VERIFIED_RESOLVED
+    log2 = tmp_path / "run2.log"
+    log2.write_text("Clean pass run 2\n", encoding="utf-8")
+    sha2 = sha256_file(log2)
+
+    def pass_eval(_it: int, _obj: dict[str, Any], _plan: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "evidence": [{"description": "Run 2 verified pass", "artifact_path": "run2.log", "checksum_sha256": sha2, "verified": True}],
+            "kpi_results": [{"name": "Test Pass Rate", "target": "100", "actual": "100", "unit": "%", "status": "PASS"}],
+        }
+
+    pass_res = engine.execute_pdca_cycle("fnd-01", dry_run=False, kpi_evaluator=pass_eval)
+    assert pass_res["objective_status"] == "COMPLETED"
+    assert len(pass_res["resolved_findings"]) == 1
+    findings = engine.store.get_findings("fnd-01")
+    assert findings[0]["status"] == "VERIFIED_RESOLVED"
+    assert findings[0]["resolved_cycle_id"] == pass_res["cycle"]["id"]
+    assert findings[0]["resolution_evidence_ref"] == "run2.log"
+
+
+def test_ai_self_approval_blocked_and_owner_secret_hmac_enforced(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify Correction 2: AI actors/channels cannot self-approve, and QUALITYBOARD_OWNER_SECRET enforces HMAC/secret."""
+    from scripts.security import compute_hmac_tag
+
+    engine = QualityBoardEngine(tmp_path)
+    engine.intake_objective(
+        objective_id="auth-01",
+        title="Approval Authentication Check",
+        objective_text="Ensure AI roles cannot self-approve.",
+        expected_outcomes=["Human-only sign-off"],
+        scope="Local gate",
+        success_criteria=["AI approval rejected"],
+    )
+    engine.run_simulated_executive_panel("auth-01")
+    engine.convene_board_meeting("auth-01")
+    engine.draft_action_plan(
+        objective_id="auth-01",
+        deliverables=["Plan"],
+        kpis=[{"name": "Gate", "target": "100", "unit": "%"}],
+        quality_standards=["Fail closed"],
+        acceptance_criteria=["Gate == 100%"],
+    )
+
+    for bad_actor in ("CEO", "CQO", "CTO", "CRO", "AI", "Subagent", "AGENT_1"):
+        with pytest.raises(GovernanceAuthorizationError, match="Autonomous AI self-approval blocked"):
+            engine.record_owner_decision(
+                objective_id="auth-01",
+                decision_input="APPROVE",
+                owner_name=bad_actor,
+            )
+
+    with pytest.raises(GovernanceAuthorizationError, match="Autonomous approval channel"):
+        engine.record_owner_decision(
+            objective_id="auth-01",
+            decision_input="APPROVE",
+            owner_name="Ahmed Alansari",
+            approval_channel="ai_agent",
+        )
+
+    monkeypatch.setenv("QUALITYBOARD_OWNER_SECRET", "owner-top-secret-key")
+    with pytest.raises(GovernanceAuthorizationError, match="Owner secret verification failed"):
+        engine.record_owner_decision(
+            objective_id="auth-01",
+            decision_input="APPROVE",
+            owner_name="Ahmed Alansari",
+            owner_secret="wrong-secret",
+        )
+
+    valid_hmac = compute_hmac_tag("owner-top-secret-key", "auth-01:1:APPROVE")
+    dec = engine.record_owner_decision(
+        objective_id="auth-01",
+        decision_input="APPROVE",
+        owner_name="Ahmed Alansari",
+        owner_secret=valid_hmac,
+    )
+    assert dec["decision"] == "APPROVE"
+    assert engine.store.get_objective("auth-01")["status"] == "APPROVED"
+
+
+def test_multiday_custom_scheduling_and_recurrence_drift_prevention(tmp_path: Path) -> None:
+    """Verify Correction 7: multi-day intervals (48h, 72h, 36h, 12h) never clamp silently and drift is blocked."""
+    sched_48 = generate_scheduler_guidance(
+        objective_id="sched-01",
+        frequency="custom",
+        workspace_root=tmp_path,
+        cli_script_path=SKILL_ROOT / "scripts" / "qualityboard_cli.py",
+        custom_interval_hours=48,
+        metrics_file="metrics/latest.json",
+    )
+    assert "0 8 */2 * *" in sched_48["posix_cron"]
+    assert "*/23" not in sched_48["posix_cron"]
+    assert "/SC DAILY /MO 2" in sched_48["windows_task_scheduler"]
+    assert "OnUnitActiveSec=48h" in sched_48["systemd_timer"]
+    assert "--enforce-custom-hours 48" in sched_48["execution_command"]
+
+    sched_12 = generate_scheduler_guidance(
+        objective_id="sched-01",
+        frequency="custom",
+        workspace_root=tmp_path,
+        cli_script_path=SKILL_ROOT / "scripts" / "qualityboard_cli.py",
+        custom_interval_hours=12,
+    )
+    assert "0 */12 * * *" in sched_12["posix_cron"]
+
+    sched_36 = generate_scheduler_guidance(
+        objective_id="sched-01",
+        frequency="custom",
+        workspace_root=tmp_path,
+        cli_script_path=SKILL_ROOT / "scripts" / "qualityboard_cli.py",
+        custom_interval_hours=36,
+    )
+    assert sched_36["cron_supported"] is False
+    assert "OnUnitActiveSec=36h" in sched_36["systemd_timer"]
+
+    # Enforce recurrence drift guard at runtime
+    engine = _create_approved_objective(tmp_path, "drift-01", frequency="daily")
+    with pytest.raises(GovernanceAuthorizationError, match="Recurrence drift blocked"):
+        engine.execute_pdca_cycle("drift-01", enforce_frequency="weekly")
+    with pytest.raises(GovernanceAuthorizationError, match="Recurrence drift blocked"):
+        engine.execute_pdca_cycle("drift-01", enforce_custom_hours=48)
+
+
+def test_dynamic_executive_deliberation_and_full_history_in_final_report(tmp_path: Path) -> None:
+    """Verify Corrections 8 & 9: distinct grounded panels and full multi-version history in final report."""
+    from scripts.security import sha256_file
+
+    ws_a = tmp_path / "ws_alpha"
+    (ws_a / "src").mkdir(parents=True)
+    (ws_a / "src" / "app.py").write_text("print('ok')\n", encoding="utf-8")
+    (ws_a / "metrics.json").write_text("{}", encoding="utf-8")
+
+    eng_a = QualityBoardEngine(ws_a)
+    eng_a.intake_objective(
+        objective_id="hist-alpha",
+        title="Production Database Migration Audit",
+        objective_text="Validate zero data loss across schema migration.",
+        expected_outcomes=["Zero missing rows"],
+        scope="Local migration script dry check",
+        constraints=[],  # Intentionally empty on high-risk keywords to elicit distinct CRO objection
+        priority="critical",
+        execution_frequency="single",
+        success_criteria=["qualitative improvement without numbers"],
+        dry_run=False,
+    )
+    panel_v1 = eng_a.run_simulated_executive_panel("hist-alpha", cycle_version=1)
+    by_role_v1 = {a["role"]: a for a in panel_v1["assessments"]}
+    assert by_role_v1["CEO"]["objection_logged"] is True
+    assert by_role_v1["CQO"]["objection_logged"] is True
+    assert by_role_v1["CRO"]["objection_logged"] is True
+    assert "Non-quantitative success criterion" in " ".join(by_role_v1["CQO"]["challenges"])
+    assert "metrics.json" in " ".join(by_role_v1["CTO"]["findings"])
+
+    eng_a.convene_board_meeting("hist-alpha", cycle_version=1)
+    eng_a.draft_action_plan(
+        objective_id="hist-alpha",
+        deliverables=["Migration Audit v1"],
+        kpis=[{"name": "Row Parity", "target": "100", "unit": "%"}],
+        quality_standards=["Row hash audit"],
+        acceptance_criteria=["Row Parity == 100%"],
+        max_iterations=3,
+    )
+    eng_a.record_owner_decision(
+        objective_id="hist-alpha",
+        decision_input="REJECT",
+        owner_name="Ahmed Alansari",
+        rationale="Require 24h post-check cadence and explicit rollback proof.",
+        amendments_requested=["Add rollback check", "Set daily cadence"],
+    )
+
+    # Revision v2 incorporates Owner rejection rationale
+    panel_v2 = eng_a.run_simulated_executive_panel("hist-alpha", cycle_version=2)
+    by_role_v2 = {a["role"]: a for a in panel_v2["assessments"]}
+    assert any("prior Owner REJECT" in f for f in by_role_v2["CEO"]["findings"])
+
+    mtg_v2 = eng_a.convene_board_meeting("hist-alpha", cycle_version=2)
+    assert any("Revision mandate from Owner REJECT" in p for p in mtg_v2["discussion_points"])
+
+    eng_a.draft_action_plan(
+        objective_id="hist-alpha",
+        deliverables=["Migration Audit v2", "Rollback Verification"],
+        kpis=[{"name": "Row Parity", "target": "100", "unit": "%"}],
+        quality_standards=["Row hash audit", "Rollback verified"],
+        acceptance_criteria=["Row Parity == 100%"],
+        execution_frequency="daily",
+        max_iterations=3,
+    )
+    eng_a.record_owner_decision(
+        objective_id="hist-alpha",
+        decision_input="APPROVE",
+        owner_name="Ahmed Alansari",
+        rationale="v2 addresses rollback requirements.",
+    )
+
+    proof = ws_a / "parity_proof.log"
+    proof.write_text("100% row parity and rollback verified.\n", encoding="utf-8")
+    proof_sha = sha256_file(proof)
+
+    def eval_v2(_it: int, _obj: dict[str, Any], _plan: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "evidence": [{"description": "Parity & rollback proof", "artifact_path": "parity_proof.log", "checksum_sha256": proof_sha, "verified": True}],
+            "kpi_results": [{"name": "Row Parity", "target": "100", "actual": "100", "unit": "%", "status": "PASS"}],
+        }
+
+    eng_a.execute_pdca_cycle("hist-alpha", dry_run=False, kpi_evaluator=eval_v2)
+
+    state = eng_a.get_full_state("hist-alpha")
+    assert len(state["all_assessments"]) == 8  # 4 from v1 + 4 from v2
+    assert len(state["all_board_meetings"]) == 2
+    assert len(state["all_action_plans"]) == 2
+    assert len(state["approvals"]) == 2
+
+    final_rep = generate_report(eng_a, "hist-alpha", "final-completion-report")
+    content = final_rep["content"]
+    assert "Cycle Version v1" in content
+    assert "Cycle Version v2" in content
+    assert "Board Meeting v1" in content
+    assert "Board Meeting v2" in content
+    assert "| v1 |" in content and "| v2 |" in content
+    assert "Require 24h post-check cadence" in content
+    assert "v2 addresses rollback requirements." in content
+    assert "VERIFIED" in content
+

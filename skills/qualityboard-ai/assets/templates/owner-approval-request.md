@@ -38,13 +38,15 @@
 
 {{APPROVAL_HISTORY}}
 
-## 5. Required Owner Decision
+## 5. Required Human Owner Decision
 
-Execution **remains blocked** until the Human Owner submits an explicit decision for `{{PLAN_VERSION}}`. Silence or incomplete feedback is never treated as approval.
+Execution **remains blocked** until the human Owner submits an explicit decision for `{{PLAN_VERSION}}`. Silence, AI role/agent self-approvals, or ambiguous responses (`ok`, `noted`, `maybe`, conditional acceptance) are **never** treated as approval and force explicit clarification.
+
+Where `QUALITYBOARD_OWNER_SECRET` or host `PreToolUse` hooks are configured, cryptographic secret/HMAC and interactive confirmation apply before approval is recorded.
 
 Valid Owner responses (supported in English, Modern Standard Arabic, Gulf Arabic dialects, or mixed phrasing):
 
-- **APPROVE:** Authorize execution within the stated scope and guardrails.
+- **APPROVE:** Authorize execution within the stated scope, cadence, and guardrails.
 - **REJECT:** Reject this proposal and return it to the Executive Board for revision.
 - **AMEND:** Request specific modifications before re-submitting a revised plan version.
 - **PAUSE / CANCEL:** Suspend or terminate the initiative.

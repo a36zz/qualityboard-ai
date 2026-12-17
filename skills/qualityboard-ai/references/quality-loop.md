@@ -6,34 +6,27 @@ QualityBoard AI executes authorized work through bounded Plan-Do-Check-Act (PDCA
 
 Before every PDCA cycle starts, `QualityBoardEngine.execute_pdca_cycle()` deterministically verifies:
 
-1. Objective status is `APPROVED` or active authorized `EXECUTING`-successor (`APPROVED` between cycles), never `PAUSED`, `STOPPED`, `EMERGENCY_STOPPED`, `CANCELLED`, `COMPLETED`, `AWAITING_OWNER_APPROVAL`, or `BOARD_REVISION_REQUIRED`.
-2. Latest `action_plan` has status `APPROVED` and matches an explicit Owner `APPROVE` record for that exact plan ID and version.
+1. Objective status is `APPROVED`, never `PAUSED`, `STOPPED`, `EMERGENCY_STOPPED`, `CANCELLED`, `COMPLETED`, `AWAITING_OWNER_APPROVAL`, or `BOARD_REVISION_REQUIRED`.
+2. Latest `action_plan` has status `APPROVED` and matches an explicit human Owner `APPROVE` record for that exact plan ID and version.
 3. Read-only mode (`read_only=True`) is **not** active (read-only permits assessment and reporting only).
-4. Current iteration does not exceed `max_iterations`, cumulative spend stays within `budget_limit_usd`, and resource metrics stay within `resource_limit`.
-5. No interrupted cycle remains unresolved and no active atomic lock exists in `.qualityboard/locks/`.
+4. Approved recurrence cadence (`execution_frequency` and `custom_interval_hours`) has not drifted (`enforce_frequency` / `enforce_custom_hours`).
+5. Current iteration does not exceed `max_iterations`, cumulative spend stays within `budget_limit_usd`, and runtime stays within `time_limit_seconds`.
+6. No interrupted cycle remains unresolved and no active atomic lock exists in `.qualityboard/locks/`.
 
-## 2. The Four PDCA Phases
+## 2. Measurement Integrity & Dry-Run Discipline
 
-- **PLAN:** Inspect objective targets, prior KPI history, open quality findings, and active risks. Record cycle plan metadata in `pdca_cycles`.
-- **DO:** Execute bounded authorized checks or controlled operations within `approved_scope_proposal`. In `--dry-run` mode, simulate actions without modifying workspace targets. Record SHA-256 checksummed evidence entries in `execution_evidence`.
-- **CHECK:** Evaluate all measured KPIs against `acceptance_criteria` and target thresholds (`PASS`, `WARN`, `FAIL`). Open `quality_findings` for any failing KPIs and verify runtime stays within `time_limit_seconds`.
-- **ACT:** Record concrete improvement recommendations and prepare the next iteration plan. If a material change (scope expansion, budget increase, architecture shift, or risk threshold change) is needed, set `requires_renewed_approval=True` and transition the objective back to `AWAITING_OWNER_APPROVAL`.
+- **Live Execution (`--live` / `dry_run=False`):** Requires empirical measurements supplied via `--metrics-file <workspace-relative.json>` or a Python `kpi_evaluator` callable. Executing live without measurements raises `GovernanceWorkflowError`. Artifact paths referenced in evidence must exist inside `workspace_root` and verify via SHA-256 checksums before `PASS` is recorded; unverified claims are downgraded to `UNVERIFIED`.
+- **Dry-Run Mode (`--dry-run` / `dry_run=True`):** Explicitly marked `SIMULATED_DRY_RUN` with `verified=False`. Dry-run iterations never mark KPIs `PASS`, never auto-resolve `OPEN` quality findings, and never advance an objective to `COMPLETED`.
 
-## 3. Mandatory Per-Cycle Outputs
+## 3. Verified Finding Closure & Material Changes
 
-Every completed cycle persists and exposes in reporting:
+- **PLAN:** Inspect objective targets, prior KPI history, open quality findings, and active risks.
+- **DO:** Load verified measurement inputs or execute controlled workspace inspection; record raw SHA-256 evidence.
+- **CHECK:** Compare measured KPIs against thresholds. Create `OPEN` findings for any `FAIL` or `UNVERIFIED` metric. Automatically transition an `OPEN` finding to `VERIFIED_RESOLVED` **only** when a subsequent non-dry-run cycle passes the corresponding KPI (`kpi_name`) backed by verified (`verified=True`) SHA-256 evidence.
+- **ACT:** Escalate material changes (`requires_renewed_approval=True`) back to `AWAITING_OWNER_APPROVAL`; otherwise transition to `COMPLETED` only when all KPIs pass with verified evidence and zero `OPEN` findings remain.
 
-1. Execution summary (`execution_summary`)
-2. Quality assessment (`quality_assessment`)
-3. Performance results (`performance_results` & `kpi_history`)
-4. Identified risks (`risk_register`)
-5. Improvement recommendations (`improvement_recommendations`)
-6. Verified evidence (`execution_evidence` with SHA-256 checksums)
-7. Next-cycle action plan (`next_cycle_plan`)
+## 4. Recurrence Scheduling, Controls, and Recovery
 
-## 4. Recurrence, Controls, and Interruption Recovery
-
-- **Supported Modes:** `single`, `manual`, `daily`, `weekly`, `custom`.
-- **Scheduling Honesty:** `SKILL.md` does not run background daemons by itself. Use `schedule-guide` to obtain opt-in commands for Windows Task Scheduler or POSIX `cron`. Never auto-register scheduled tasks.
-- **Lifecycle Controls:** `pause`, `resume`, `stop`, and `emergency-stop` take effect immediately and write hash-chained audit records.
-- **Interruption Recovery:** If a process terminates mid-cycle (`PLANNING`, `DOING`, `CHECKING`, `ACTING`), run `recover --objective-id <id>` to safely clear stale locks, mark the incomplete cycle `RECOVERED`, preserve prior completed KPI history, and prevent duplicate execution.
+- **Supported Modes:** `single`, `manual`, `daily`, `weekly`, `custom` (supporting any `custom_interval_hours >= 1`, including multi-day intervals like `48h` / `72h` via `0 8 */days * *`, Windows `/SC DAILY /MO days`, or `systemd` `OnUnitActiveSec` without silent clamping).
+- **Scheduling Honesty:** `SKILL.md` does not run background daemons by itself. Use `schedule-guide --frequency ... --custom-hours ... --metrics-file ...` to inspect host scheduler commands. Never auto-register background tasks.
+- **Controls & Recovery:** Supports `pause`, `resume`, `stop`, `emergency-stop`, and `recover` for interrupted cycles while preserving full multi-version history.

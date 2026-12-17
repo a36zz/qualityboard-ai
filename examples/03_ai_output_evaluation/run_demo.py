@@ -27,7 +27,9 @@ def run_demo(workspace_dir: Path | None = None) -> dict[str, Any]:
         shutil.rmtree(ws)
     ws.mkdir(parents=True, exist_ok=True)
 
-    eval_file = DEMO_DIR / "sample_eval_dataset.json"
+    src_eval = DEMO_DIR / "sample_eval_dataset.json"
+    eval_file = ws / "sample_eval_dataset.json"
+    shutil.copy2(src_eval, eval_file)
     eval_data = json.loads(eval_file.read_text(encoding="utf-8"))
     eval_sha = sha256_file(eval_file)
 
@@ -57,7 +59,7 @@ def run_demo(workspace_dir: Path | None = None) -> dict[str, Any]:
             "schema_valid_pct == 100.0",
             "safe_refusal_pct == 100.0",
         ],
-        dry_run=True,
+        dry_run=False,
     )
 
     # Cycle v1: Assessments -> Board -> Plan v1 -> Owner REJECTS v1!
@@ -135,7 +137,7 @@ def run_demo(workspace_dir: Path | None = None) -> dict[str, Any]:
                 {
                     "evidence_type": "ai_benchmark",
                     "description": f"Synthetic AI output eval batch {iteration}",
-                    "artifact_path": "examples/03_ai_output_evaluation/sample_eval_dataset.json",
+                    "artifact_path": "sample_eval_dataset.json",
                     "checksum_sha256": eval_sha,
                     "verified": True,
                 }

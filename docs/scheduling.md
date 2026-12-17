@@ -1,51 +1,49 @@
-# Scheduling and Recurrence Guide
+# Scheduling & Recurrence Integration Guide
 
-## Critical Technical Reality
+QualityBoard AI supports five recurrence profiles at intake and Action Plan drafting:
 
-**`SKILL.md` files alone do NOT provide persistent background scheduling.**
+- `single` — One controlled execution cycle after explicit Owner approval.
+- `manual` — Operator/Owner-triggered iterations on demand.
+- `daily` — One cycle every 24 hours (`custom_interval_hours = 24`).
+- `weekly` — One cycle every 168 hours (`custom_interval_hours = 168`).
+- `custom` — Explicit interval defined via `--custom-hours <N>` (`N >= 1`), supporting sub-24h intervals (e.g. `6h`, `12h`), exact multi-day intervals (e.g. `48h` / every 2 days, `72h` / every 3 days), or non-divisor custom hours (e.g. `36h`).
 
-Agent Skills are loaded on demand during an active agent session. QualityBoard AI supports five recurrence classifications (`single`, `manual`, `daily`, `weekly`, `custom`), tracks recurrence intent in SQLite, and provides opt-in configuration generators—but **never registers OS background tasks automatically**.
+---
 
-## Supported Recurrence Modes
+## 1. Critical Scheduling Architecture Disclosure
 
-| Mode | Behavior | Scheduler Required? |
-| :--- | :--- | :--- |
-| `single` | Runs once after Owner approval and closes upon target attainment | No |
-| `manual` | Runs only when explicitly invoked by the Owner or agent operator | No |
-| `daily` | Intended for 24-hour PDCA quality checks | Yes (External OS scheduler or runtime cron) |
-| `weekly` | Intended for 7-day executive reviews and trend reports | Yes (External OS scheduler or runtime cron) |
-| `custom` | User-specified interval (e.g., every N hours) | Yes (External OS scheduler or runtime cron) |
+> [!IMPORTANT]
+> `SKILL.md` files are static prompt-triggered instructions and do **not** provide persistent OS background scheduling by themselves. QualityBoard AI **never** silently alters approved recurrence intervals and **never** auto-registers Windows Task Scheduler jobs, `cron` entries, or `systemd` timers.
 
-## Generating Opt-In Scheduler Configuration
+True automated recurrence requires:
 
-Use `schedule-guide` to inspect exact operator-applied commands without modifying OS scheduling tables:
+1. An approved Action Plan (`status = APPROVED`) with `--metrics-file` telemetry generation configured for live cycles (`--live --metrics-file <path>`).
+2. Explicit human Owner registration of a supported OS scheduler or orchestrator using the non-destructive `schedule-guide` generator.
+3. Optional runtime drift enforcement (`--enforce-frequency` and `--enforce-custom-hours`), which blocks `run-cycle` if invoked with a mismatched cadence unless a revised plan is approved.
+
+---
+
+## 2. Generating Safe Scheduler Commands
 
 ```bash
-python3 skills/qualityboard-ai/scripts/qualityboard_cli.py \
-  --workspace /path/to/workspace \
-  schedule-guide \
-  --objective-id my-obj-01 \
-  --frequency daily
+# Daily recurrence (live mode referencing workspace telemetry JSON)
+python3 skills/qualityboard-ai/scripts/qualityboard_cli.py schedule-guide \
+  --objective-id my-obj \
+  --frequency daily \
+  --metrics-file metrics/latest.json
+
+# Custom 48-hour (every 2 days) recurrence without silent truncation
+python3 skills/qualityboard-ai/scripts/qualityboard_cli.py schedule-guide \
+  --objective-id my-obj \
+  --frequency custom \
+  --custom-hours 48 \
+  --metrics-file metrics/latest.json
 ```
 
-## Windows Task Scheduler Integration (Manual Opt-In)
+How `scheduler.py` handles custom intervals cleanly:
 
-After explicit Owner approval of the Strategic Action Plan, an authorized Windows operator may register a scheduled task manually:
+- **Exact Hour Divisors (`1..23h` dividing 24, e.g. `6h`, `12h`):** Emits `0 */N * * *` cron, Windows `/SC HOURLY /MO N`, and systemd `OnUnitActiveSec=Nh`.
+- **Exact Multi-Day Multiples (`24h`, `48h`, `72h`, ...):** Emits `0 8 */D * *` cron (where `D = hours // 24`), Windows `/SC DAILY /MO D`, and systemd `OnUnitActiveSec=Nh` — **never** clamping `48h` down to `*/23`.
+- **Non-Standard Multi-Hour Intervals (e.g. `36h`):** Clearly reports that POSIX cron lacks fixed multi-hour intervals across day rollovers without helper scripts, while providing exact Windows `/SC HOURLY /MO N` and `systemd` `OnUnitActiveSec=Nh` timer configurations.
 
-```powershell
-schtasks /Create /TN "QualityBoardAI_my-obj-01" `
-  /TR "python \"C:\path\to\skills\qualityboard-ai\scripts\qualityboard_cli.py\" run-cycle --workspace \"C:\path\to\workspace\" --objective-id my-obj-01" `
-  /SC DAILY /ST 08:00
-```
-
-## Linux / macOS Cron Integration (Manual Opt-In)
-
-```cron
-0 8 * * * python3 "/path/to/skills/qualityboard-ai/scripts/qualityboard_cli.py" run-cycle --workspace "/path/to/workspace" --objective-id my-obj-01 >> "/path/to/workspace/.qualityboard/scheduler.log" 2>&1
-```
-
-## Operational Guardrails for Automated Recurrence
-
-- **Pre-Approved Plan Required:** Scheduled invocations still verify an active `APPROVED` plan version; if the plan is `PAUSED`, `STOPPED`, `EMERGENCY_STOPPED`, or awaiting renewed approval for a material change, the scheduled invocation exits safely without running `DO`.
-- **Duplicate Prevention:** Atomic locks in `.qualityboard/locks/` reject overlapping executions.
-- **Hard Caps:** `max_iterations`, `time_limit_seconds`, `budget_limit_usd`, and `resource_limit` bound every automated iteration.
+Every generated command pins `--enforce-frequency` and `--enforce-custom-hours` so accidental schedule edits cannot silently alter the Owner-approved recurrence.

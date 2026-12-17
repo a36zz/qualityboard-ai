@@ -107,5 +107,55 @@ def test_release_zip_packager_builds_clean_archive(tmp_path: Path) -> None:
     with zipfile.ZipFile(zip_out, "r") as zf:
         names = zf.namelist()
         assert "qualityboard-ai-v1.0.0/skills/qualityboard-ai/SKILL.md" in names
+        assert "qualityboard-ai-v1.0.0/skills/qualityboard-ai/scripts/pretool_guard.py" in names
         assert "qualityboard-ai-v1.0.0/LICENSE" in names
         assert not any("__pycache__" in n or n.endswith(".db") for n in names)
+
+
+def test_openai_yaml_structural_validation_and_install_checksum_parity(tmp_path: Path) -> None:
+    """Verify openai.yaml validation rules, SHA-256 installation parity, and opt-in hook installation."""
+    from scripts.validate_skill import validate_openai_yaml
+
+    bad_skill = tmp_path / "demo-skill"
+    (bad_skill / "agents").mkdir(parents=True)
+    (bad_skill / "agents" / "openai.yaml").write_text(
+        (
+            "interface:\n"
+            '  display_name: "Demo"\n'
+            '  short_description: "Too short"\n'
+            '  brand_color: "NOT_HEX"\n'
+            '  default_prompt: "Run without dollar skill mention"\n'
+            "policy:\n"
+            "  allow_implicit_invocation: maybe\n"
+        ),
+        encoding="utf-8",
+    )
+    errs = validate_openai_yaml(bad_skill, "demo-skill")
+    assert any("short_description" in e for e in errs)
+    assert any("brand_color" in e for e in errs)
+    assert any("$demo-skill" in e for e in errs)
+    assert any("allow_implicit_invocation" in e for e in errs)
+
+    # Install cleanly with pre-existing hook file, confirm SHA-256 parity and non-destructive merge
+    target = tmp_path / "hook_ws"
+    (target / ".agents").mkdir(parents=True)
+    (target / ".agents" / "hooks.json").write_text(
+        json.dumps({"hooks": {"PreToolUse": [{"matcher": "custom", "hooks": []}]}}),
+        encoding="utf-8",
+    )
+
+    installed = installer.install_skill(
+        platform="all", scope="project", target_dir=target, mode="copy", verify=True, install_hooks=True
+    )
+    assert all(item["verified"] and item["file_count"] >= 25 for item in installed)
+    hooks_data = json.loads((target / ".agents" / "hooks.json").read_text(encoding="utf-8"))
+    assert len(hooks_data["hooks"]["PreToolUse"]) == 2
+    assert (target / ".claude" / "settings.json").is_file()
+
+    # Mutate one copied file and confirm --verify-only detects checksum mismatch
+    copied_script = target / ".agents" / "skills" / "qualityboard-ai" / "scripts" / "pretool_guard.py"
+    copied_script.write_text("# tampered\n", encoding="utf-8")
+    verify_res = installer.verify_existing_installations(platform="antigravity", scope="project", target_dir=target)
+    assert verify_res[0]["verified"] is False
+    assert "scripts/pretool_guard.py" in verify_res[0]["mismatched_files"]
+

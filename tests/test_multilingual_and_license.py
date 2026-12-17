@@ -153,3 +153,84 @@ def test_license_and_copyright_consistency() -> None:
     assert "Source-Available" in comm_text
     assert "separate written commercial license" in comm_text.lower()
     assert "not" in comm_text.lower() and "osi-approved open-source" in comm_text.lower()
+
+
+def test_ambiguous_hedged_phrases_require_clarification_and_multifield_normalization(tmp_path: Path) -> None:
+    """Verify Correction 4: ambiguous approval tokens fail closed and Arabic CLI fields normalize cleanly."""
+    import pytest
+    from scripts.governance import GovernanceAuthorizationError
+
+    # 1. Ambiguous / acknowledged / hedged responses NEVER approve execution
+    ambiguous_inputs = (
+        "ok",
+        "seen",
+        "noted",
+        "maybe",
+        "looks interesting",
+        "approve?",
+        "approve and reject",
+        "\u0645\u0645\u0643\u0646 \u0645\u0648\u0627\u0641\u0642",  # maybe approved
+        "\u0628\u0634\u0648\u0641 \u0628\u0639\u062f\u064a\u0646",  # I will see later
+    )
+    for phrase in ambiguous_inputs:
+        res = parse_governance_command(phrase)
+        assert res.requires_clarification is True, f"Expected clarification flag for {phrase!r}"
+        assert res.command in {"AMBIGUOUS", "UNKNOWN"}
+
+    # 2. Negated and idiomatic Gulf/MSA phrases classify cleanly
+    assert parse_governance_command("\u062a\u0648\u0643\u0644\u0646\u0627 \u0639\u0644\u0649 \u0627\u0644\u0644\u0647").command == "APPROVE"
+    assert parse_governance_command("\u0644\u0627 \u062a\u0639\u062a\u0645\u062f").command == "REJECT"
+    assert parse_governance_command("\u0645\u0648 \u0645\u0648\u0627\u0641\u0642").command == "REJECT"
+
+    # 3. Multi-day Arabic interval ("every two days") sets custom 48h instead of daily
+    every_two_days = normalize_intake_payload(
+        "\u0646\u0628\u064a \u062a\u062f\u0642\u064a\u0642 \u062c\u0648\u062f\u0629 \u0627\u0644\u0628\u064a\u0627\u0646\u0627\u062a \u0643\u0644 \u064a\u0648\u0645\u064a\u0646"
+    )
+    assert every_two_days.detected_frequency == "custom"
+    assert every_two_days.detected_custom_interval_hours == 48
+
+    # 4. Arabic passed into ALL fields (title, scope, outcomes, constraints, resources, criteria, rationale, amendments)
+    engine = QualityBoardEngine(tmp_path)
+    intake = engine.intake_objective(
+        objective_id="ml-allfields-01",
+        title="\u062a\u062d\u0633\u064a\u0646 \u0627\u0644\u062c\u0648\u062f\u0629",
+        objective_text="\u0646\u0628\u064a \u062a\u062f\u0642\u064a\u0642 \u0627\u0644\u0643\u0648\u062f \u0643\u0644 \u064a\u0648\u0645\u064a\u0646",
+        expected_outcomes=["\u0635\u0641\u0631 \u0627\u062e\u0637\u0627\u0621"],
+        scope="\u0646\u0637\u0627\u0642 \u0627\u0644\u0645\u0634\u0631\u0648\u0639",
+        constraints=["\u0628\u062d\u062f \u0627\u0642\u0635\u0649 \u0662 \u062f\u0648\u0631\u0627\u062a"],
+        resources=["\u0627\u062e\u062a\u0628\u0627\u0631\u0627\u062a \u0627\u0644\u0646\u0638\u0627\u0645"],
+        success_criteria=["\u0661\u0660\u0660% \u0646\u062c\u0627\u062d"],
+    )
+    obj = intake["objective"]
+    assert obj["execution_frequency"] == "custom"
+    assert obj["custom_interval_hours"] == 48
+    assert find_arabic_script_issues(obj["title"]) == []
+    assert find_arabic_script_issues(obj["scope"]) == []
+
+    engine.run_simulated_executive_panel("ml-allfields-01")
+    engine.convene_board_meeting("ml-allfields-01")
+    engine.draft_action_plan(
+        objective_id="ml-allfields-01",
+        deliverables=["\u0627\u0644\u062a\u0642\u0631\u064a\u0631 \u0627\u0644\u0646\u0647\u0627\u0626\u064a"],
+        kpis=[{"name": "Code Quality Score", "target": "100", "unit": "%"}],
+        quality_standards=["Verified metrics"],
+        acceptance_criteria=["\u0635\u0641\u0631 \u0627\u062e\u0637\u0627\u0621"],
+    )
+    for bad_dec in ("ok", "\u0645\u0645\u0643\u0646 \u0645\u0648\u0627\u0641\u0642"):
+        with pytest.raises(GovernanceAuthorizationError, match="unambiguous explicit command"):
+            engine.record_owner_decision(
+                objective_id="ml-allfields-01",
+                decision_input=bad_dec,
+                owner_name="Ahmed Alansari",
+            )
+    dec = engine.record_owner_decision(
+        objective_id="ml-allfields-01",
+        decision_input="\u062a\u0648\u0643\u0644\u0646\u0627 \u0639\u0644\u0649 \u0627\u0644\u0644\u0647",
+        owner_name="Ahmed Alansari",
+        rationale="\u0645\u0648\u0627\u0641\u0642 \u0644\u0644\u062a\u0646\u0641\u064a\u0630",
+        amendments_requested=["\u0635\u0641\u0631 \u0627\u062e\u0637\u0627\u0621"],
+    )
+    assert dec["decision"] == "APPROVE"
+    rep = generate_report(engine, "ml-allfields-01", "final-completion-report")
+    assert find_arabic_script_issues(rep["content"]) == []
+

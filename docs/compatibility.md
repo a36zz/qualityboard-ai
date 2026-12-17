@@ -1,28 +1,27 @@
-# Platform Compatibility Matrix
+# Cross-Platform Compatibility Matrix & Verification Evidence
 
-QualityBoard AI implements the open **Agent Skills Specification** (`https://agentskills.io/specification`) using a single canonical package (`skills/qualityboard-ai/`).
+QualityBoard AI maintains **one canonical implementation** inside `skills/qualityboard-ai/` supporting Agent Skills discovery across Google Antigravity, OpenAI Codex, and Anthropic Claude Code.
 
-## 1. Platform Discovery and Execution Verification Matrix
+---
 
-| Platform / Runtime | Discovery Path | Metadata & Format | Installer Deployment | Live Subagent Delegation | Live Skill Discovery & Invocation |
+## 1. Verified Compatibility Status
+
+| Platform | Discovery Paths | Metadata & Hook Assets | Spec & SHA-256 Parity | Subagent Isolation | Live Host CLI Discovery / Runtime |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Google Antigravity** | `.agents/skills/qualityboard-ai/` (project) / `~/.gemini/config/skills/qualityboard-ai/` (user) | Standard `SKILL.md` + `references/` | **PASSED** (`install.py` verified copy & spec check) | **PASSED** (4 isolated `self` subagents verified in `/tmp` sandbox) | **NOT TESTED** in fresh session (mid-session remote VM provider snapshot returned `skill not found`) |
-| **OpenAI Codex** | `.agents/skills/qualityboard-ai/` (project) / `~/.agents/skills/qualityboard-ai/` (user) | Standard `SKILL.md` + `agents/openai.yaml` | **PASSED** (`install.py` deployment & `openai.yaml` syntax verified) | **NOT TESTED** | **NOT TESTED** (`codex` CLI unavailable in VM) |
-| **Anthropic Claude Code** | `.claude/skills/qualityboard-ai/` (project) / `~/.claude/skills/qualityboard-ai/` (user) | Standard `SKILL.md` + `references/` | **PASSED** (`install.py` deployment & `SKILL.md` spec verified) | **NOT TESTED** | **NOT TESTED** (`claude` CLI unavailable in VM) |
-| **Standalone Python CLI** | Direct CLI (`scripts/qualityboard_cli.py`) | Pure Python `>= 3.10` stdlib | **PASSED** | Simulated fallback (`execution_mode=simulated_independent`, disclosed) | **PASSED** (full `pytest` suite & 3 synthetic demos) |
+| **Google Antigravity** | `.agents/skills/qualityboard-ai/` (project) / `~/.agents/skills/qualityboard-ai/` (user) | `SKILL.md`, `references/`, opt-in `.agents/hooks.json` (`pretool_guard.py`) | **PASSED** (`32` files SHA-256 matched) | **PASSED** (4 isolated `self` subagents recorded `mode=subagent` in `/tmp/qa_e2e_verify`) | **FAILED** mid-session remote `list_skills` (`skill not found`, provider snapshot loaded at boot); fresh desktop restart **NOT TESTED** |
+| **OpenAI Codex** | `.agents/skills/qualityboard-ai/` (project) / `~/.agents/skills/qualityboard-ai/` (user) | `SKILL.md` + `agents/openai.yaml` (`interface` + `policy` validated) | **PASSED** (`validate_skill.py` + `openai.yaml` structural checks) | **NOT TESTED** | **NOT TESTED** (`codex` CLI binary not installed on VM) |
+| **Anthropic Claude Code** | `.claude/skills/qualityboard-ai/` (project) / `~/.claude/skills/qualityboard-ai/` (user) | `SKILL.md`, `references/`, opt-in `.claude/settings.json` (`PreToolUse`) | **PASSED** (`32` files SHA-256 matched + hook JSON tested) | **NOT TESTED** | **NOT TESTED** (`claude` CLI binary not installed on VM) |
+| **Standalone Python CLI** | `skills/qualityboard-ai/scripts/qualityboard_cli.py` | Pure Python `>= 3.10` stdlib (`sqlite3`) | **PASSED** (`validate_skill.py` + 39 pytest items) | Simulated fallback (`limitation_disclosed=True`) | **PASSED** (3 demos + controlled calculator E2E lifecycle verified) |
 
-## 2. Verification Honesty Policy
+---
 
-Per QualityBoard AI engineering standards:
+## 2. Host Enforcement Capability Differences
 
-- **Spec & Structure Compliance** (`SKILL.md` frontmatter, directory name match, description limits, relative references, `agents/openai.yaml` syntax, and installer placement into `.agents/skills/` and `.claude/skills/`) is tested automatically via `validate_skill.py` and `pytest`.
-- **Live Runtime Discovery & Execution** is marked `PASSED` **only** where actual runtime execution was observed:
-  - In the remote Antigravity VM, four parallel isolated subagents (`CEO`, `CQO`, `CTO`, `CRO`) genuinely executed `assess-role --execution-mode subagent` and produced a verified Board Meeting and intact SHA-256 audit chain.
-  - Because the remote VM mounts skills at session launch, newly installed `.agents/skills/qualityboard-ai` files were not picked up mid-conversation by `lookup_skill`; therefore fresh-session Antigravity auto-discovery remains **`NOT TESTED`**.
-  - Because `codex` and `claude` CLIs are not present in the build VM, live OpenAI Codex and Anthropic Claude Code runtime tests remain **`NOT TESTED`**.
+- **Antigravity & Claude Code (`--install-hooks`):** Support deterministic `PreToolUse` command guards via [pretool_guard.py](../skills/qualityboard-ai/scripts/pretool_guard.py), intercepting pre-approval `run-cycle`, missing `--metrics-file` live runs, AI actor impersonation, and direct `sqlite3` database tampering when hooks are active.
+- **OpenAI Codex:** Does **not** expose workspace `hooks.json` `PreToolUse` hooks; relies on `governance.py` state enforcement, `QUALITYBOARD_OWNER_SECRET`, or OS user separation.
 
-## 3. Host Environment Requirements
+---
 
-- Python `>= 3.10` (`sqlite3`, `json`, `pathlib`, `hashlib`, `zipfile` — standard library only).
-- Zero additional paid APIs, external LLM keys, or proprietary orchestration frameworks required.
-- Multilingual support (English, Modern Standard Arabic, Gulf Arabic dialects, mixed Arabic-English, informal Arabic) combines the host agent's language understanding with deterministic normalization in `scripts/multilingual.py`.
+## 3. Honesty Policy Notice
+
+Platform runtime compatibility with OpenAI Codex CLI, Anthropic Claude Code CLI, and fresh Antigravity desktop auto-discovery is explicitly **not** claimed until runtime discovery and invocation are executed directly inside those host tools.

@@ -79,7 +79,7 @@ def build_release_zip(output_zip: str | Path, version: str = "1.0.0") -> dict[st
             info = zipfile.ZipInfo(arcname, date_time=(2026, 12, 17, 0, 0, 0))
             info.compress_type = zipfile.ZIP_DEFLATED
             # Preserve executable bit for shell/python entrypoints cleanly.
-            mode = 0o755 if src.suffix in {".sh"} or src.name in {"install.py", "qualityboard_cli.py", "validate_skill.py"} else 0o644
+            mode = 0o755 if src.suffix in {".sh"} or src.name in {"install.py", "qualityboard_cli.py", "validate_skill.py", "pretool_guard.py"} else 0o644
             info.external_attr = mode << 16
             zf.writestr(info, src.read_bytes())
 

@@ -1,49 +1,34 @@
-# Governance Model
+# Governance Model & Executive Mandate Rules
 
-QualityBoard AI enforces a structured, auditable corporate-style governance model while recognizing that **only the human Owner holds real decision-making authority**.
+QualityBoard AI replaces single-prompt agent guesses with structured, role-separated executive governance where the human Owner holds final authority.
 
-## 1. The Four AI Executives
+---
 
-| Role | Primary Domain | Key Veto / Challenge Authority |
+## 1. Four-Executive Board Architecture
+
+| Role | Executive Focus | Veto & Challenge Scope |
 | :--- | :--- | :--- |
-| **CEO** | Strategy, objective clarity, priorities, meeting chairmanship | Challenges scope creep and unclear business outcomes |
-| **CQO** | QA/QC, standards, KPIs, acceptance criteria, evidence | Objects to qualitative-only metrics and unverified success claims |
-| **CTO** | Technical feasibility, architecture, determinism, automation | Challenges unrealistic schedules, external dependencies, and missing recovery |
-| **CRO** | Security, privacy, compliance, risk register, operational limits | Blocks execution lacking Owner gates, bounds, or injection safeguards |
+| **CEO** | Business priority, outcome alignment, scope boundaries, Chair of Board Meetings | Challenges scope drift, priority-vs-cadence mismatches, unaddressed Owner rejection feedback |
+| **CQO** | Quantitative KPIs, acceptance criteria, SHA-256 verification, finding resolution | Challenges non-numeric criteria, simulated claims, and attempts to close findings without verified evidence |
+| **CTO** | Workspace structure inspection, technical telemetry hooks, scheduler accuracy, locking | Challenges empty/uninstrumented workspaces, cron approximations on multi-hour cadences, missing locks |
+| **CRO** | Threat modeling, injection defense, secret hygiene, approval boundaries, host limits | Challenges missing Owner secret controls, high-risk domains lacking constraints, injection indicators |
 
-> **Transparency Requirement:** AI executives are structured analytical personas modeled on 15+ years of executive standards—not human employees, and not holders of real-world professional certifications or fiduciary authority.
+No AI executive is represented as a human employee or holder of professional licensure.
 
-## 2. Mandatory Five-Phase State Machine
+---
 
-```mermaid
-stateDiagram-v2
-    [*] --> INTAKE_COLLECTED : Phase 01 Intake Complete
-    [*] --> CLARIFICATION_NEEDED : Missing Scope / Outcomes / Criteria
-    CLARIFICATION_NEEDED --> INTAKE_COLLECTED : Owner Clarifies
-    INTAKE_COLLECTED --> ASSESSMENTS_COMPLETE : Phase 02 (4 Independent Roles)
-    ASSESSMENTS_COMPLETE --> BOARD_MEETING_HELD : Phase 03 Board Meeting
-    BOARD_MEETING_HELD --> AWAITING_OWNER_APPROVAL : Phase 04 Plan vN Drafted
-    AWAITING_OWNER_APPROVAL --> APPROVED : Phase 05 Owner APPROVE
-    AWAITING_OWNER_APPROVAL --> BOARD_REVISION_REQUIRED : Owner REJECT / AMEND
-    BOARD_REVISION_REQUIRED --> ASSESSMENTS_COMPLETE : Revised Evaluation (vN+1)
-    AWAITING_OWNER_APPROVAL --> PAUSED : Owner PAUSE
-    AWAITING_OWNER_APPROVAL --> CANCELLED : Owner CANCEL
-    APPROVED --> EXECUTING : PDCA Cycle Start
-    EXECUTING --> APPROVED : Cycle Completed (More Cycles Remaining)
-    EXECUTING --> AWAITING_OWNER_APPROVAL : Material Change Proposed in ACT
-    EXECUTING --> COMPLETED : Stop Conditions & KPIs Satisfied
-    APPROVED --> PAUSED : Pause Requested
-    PAUSED --> APPROVED : Explicit Resume
-    EXECUTING --> EMERGENCY_STOPPED : Emergency Stop
-```
+## 2. Dynamic Deliberation & Historical Lineage
 
-## 3. Non-Groupthink & Dissent Preservation
+- `run_simulated_executive_panel()` grounds every assessment in concrete objective attributes (`expected_outcomes`, `success_criteria`, `constraints`, `priority`, `execution_frequency`), persisted historical `OPEN` findings, prior Owner `REJECT`/`AMEND` amendments, and read-only workspace inspection (`_inspect_workspace_context()`).
+- `convene_board_meeting()` synthesizes actual executive challenges, logged dissents, tracked risk register items, and concrete mitigation resolutions—and rejects rubber-stamp consensus (`groupthink` gate).
+- Every assessment cycle (`v1`, `v2`, ...), board meeting, action plan version, Owner decision, open/resolved finding, and verified/simulated evidence entry is preserved permanently in SQLite and rendered in `final-completion-report`.
 
-- Board meetings cannot proceed unless all 4 roles have recorded independent assumptions, uncertainties, alternatives, and measurable outcomes, and at least one executive logs a substantive challenge or objection.
-- Dissenting opinions are preserved verbatim in `board_meetings` and rendered in both `Board Meeting Minutes` and `Owner Approval Request` so the human Owner sees trade-offs before deciding.
+---
 
-## 4. Non-Bypassable Owner Gate Rules
+## 3. Fail-Closed Approval & Finding Closure Rules
 
-- Silence, empty strings, or ambiguous remarks return `UNKNOWN` and never count as approval.
-- Rejected (`REJECT`) or amended (`AMEND`) plans transition to `BOARD_REVISION_REQUIRED` and cannot execute.
-- Material changes surfaced during PDCA `ACT` automatically set `requires_renewed_approval=True` and transition back to `AWAITING_OWNER_APPROVAL`.
+1. **Human-Only Decisions:** Approvals attributed to AI role names or automated channels fail with `GovernanceAuthorizationError`.
+2. **Unambiguous Phrasing Required:** Empty inputs, silence, or hedged responses (`ok`, `noted`, `maybe`, tentative Arabic expressions) raise clarification errors and write audit events rather than approving execution.
+3. **Negation Accuracy:** Negative English and Arabic approval phrases (such as `not approved` or equivalent Arabic/Gulf negations) parse accurately as `REJECT` without spurious conflict ambiguity.
+4. **Verified Finding Resolution:** `OPEN` `quality_findings` transition to `VERIFIED_RESOLVED` **exclusively** when a non-dry-run cycle passes the corresponding KPI (`kpi_name`) backed by verified workspace SHA-256 evidence.
+5. **Material Change Gate:** Changes to scope, budget caps, cadence, or material assumptions set `requires_renewed_approval=True` and halt execution until a revised plan receives explicit Owner approval.

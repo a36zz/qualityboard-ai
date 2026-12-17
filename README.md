@@ -155,14 +155,14 @@ Every completed PDCA iteration produces and persists:
 
 ## Supported Platform Compatibility Matrix
 
-| Platform | Discovery Location | Format & Extensions | Installer Verification | Live Subagent Test | Live Runtime Discovery & Invocation |
+| Platform | Discovery Location | Format & Extensions | Installer & Spec Parity | Live Subagent Test | Live Runtime Discovery & Invocation |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Google Antigravity** | `.agents/skills/qualityboard-ai/` (project) / `~/.gemini/config/skills/qualityboard-ai/` (user) | `SKILL.md` (`agentskills.io`) + `references/` | **PASSED** (`install.py` copy & spec validation) | **PASSED** (4 isolated `self` subagents verified in `/tmp`) | **NOT TESTED** in fresh session (mid-session remote VM provider snapshot returned `skill not found`) |
-| **OpenAI Codex** | `.agents/skills/qualityboard-ai/` (project) / `~/.agents/skills/qualityboard-ai/` (user) | `SKILL.md` + `agents/openai.yaml` | **PASSED** (`install.py` placement & `openai.yaml` check) | **NOT TESTED** | **NOT TESTED** (`codex` CLI unavailable in VM) |
-| **Anthropic Claude Code** | `.claude/skills/qualityboard-ai/` (project) / `~/.claude/skills/qualityboard-ai/` (user) | `SKILL.md` + `references/` | **PASSED** (`install.py` placement & spec check) | **NOT TESTED** | **NOT TESTED** (`claude` CLI unavailable in VM) |
-| **Standalone Python CLI** | `skills/qualityboard-ai/scripts/qualityboard_cli.py` | Pure Python `>= 3.10` stdlib | **PASSED** | Simulated fallback (`limitation_disclosed=True`) | **PASSED** (automated test suite & 3 demos) |
+| **Google Antigravity** | `.agents/skills/qualityboard-ai/` (project) / `~/.agents/skills/qualityboard-ai/` (user) | `SKILL.md` (`agentskills.io`) + `references/` + opt-in `.agents/hooks.json` | **PASSED** (`32` files SHA-256 matched) | **PASSED** (4 isolated `self` subagents verified in `/tmp/qa_e2e_verify`) | **FAILED** mid-session remote `list_skills` (`skill not found`); fresh desktop restart **NOT TESTED** |
+| **OpenAI Codex** | `.agents/skills/qualityboard-ai/` (project) / `~/.agents/skills/qualityboard-ai/` (user) | `SKILL.md` + `agents/openai.yaml` | **PASSED** (`install.py` parity & `openai.yaml` check) | **NOT TESTED** | **NOT TESTED** (`codex` CLI unavailable in VM) |
+| **Anthropic Claude Code** | `.claude/skills/qualityboard-ai/` (project) / `~/.claude/skills/qualityboard-ai/` (user) | `SKILL.md` + `references/` + opt-in `.claude/settings.json` | **PASSED** (`32` files SHA-256 matched + hook JSON tested) | **NOT TESTED** | **NOT TESTED** (`claude` CLI unavailable in VM) |
+| **Standalone Python CLI** | `skills/qualityboard-ai/scripts/qualityboard_cli.py` | Pure Python `>= 3.10` stdlib | **PASSED** (`39` pytest items) | Simulated fallback (`limitation_disclosed=True`) | **PASSED** (3 demos + controlled calculator E2E run) |
 
-> See [docs/compatibility.md](docs/compatibility.md) for full details and strict verification-honesty guidelines.
+> See [docs/compatibility.md](docs/compatibility.md) for strict runtime verification details and host-hook boundaries.
 
 ---
 
@@ -174,7 +174,13 @@ Install the canonical package (`skills/qualityboard-ai/`) into your target works
 # Linux / macOS — install for Antigravity, Codex, and Claude Code in a target project
 ./installers/install.sh --platform all --scope project --target /path/to/project
 
-# Or install directly via Python
+# Include opt-in PreToolUse host guard hooks (.agents/hooks.json & .claude/settings.json)
+python3 installers/install.py --platform all --scope project --target /path/to/project --install-hooks
+
+# Verify SHA-256 manifest parity of an existing installation
+python3 installers/install.py --platform all --scope project --target /path/to/project --verify-only
+
+# Or install at user scope
 python3 installers/install.py --platform antigravity --scope user
 python3 installers/install.py --platform codex --scope user
 python3 installers/install.py --platform claude --scope user
@@ -182,10 +188,10 @@ python3 installers/install.py --platform claude --scope user
 
 ```powershell
 # Windows PowerShell
-.\installers\install.ps1 -Platform all -Scope project -Target C:\path\to\project
+.\installers\install.ps1 -Platform all -Scope project -Target C:\path\to\project -InstallHooks
 ```
 
-Verify any installation against the Agent Skills specification:
+Validate any installation against the Agent Skills specification, `agents/openai.yaml`, and canonical manifest:
 
 ```bash
 python3 skills/qualityboard-ai/scripts/validate_skill.py skills/qualityboard-ai --json
@@ -199,7 +205,7 @@ python3 skills/qualityboard-ai/scripts/validate_skill.py skills/qualityboard-ai 
 CLI="skills/qualityboard-ai/scripts/qualityboard_cli.py"
 WS="/tmp/qb_demo"
 
-# 1. Phase 01 — Intake
+# 1. Phase 01 — Intake (supports English, MSA, Gulf Arabic, & --custom-hours)
 python3 "$CLI" --workspace "$WS" intake \
   --objective-id obj-01 \
   --title "API Regression Quality Gate" \
@@ -207,9 +213,9 @@ python3 "$CLI" --workspace "$WS" intake \
   --scope "Local workspace regression suite only" \
   --outcome "100% passing tests" \
   --criterion "test_pass_rate == 100%" \
-  --priority high --frequency daily --dry-run
+  --priority high --frequency custom --custom-hours 48
 
-# 2. Phase 02 & 03 — Assessments (CLI simulated fallback) + Board Meeting
+# 2. Phase 02 & 03 — Assessments (CLI simulated fallback) + Dynamic Board Meeting
 python3 "$CLI" --workspace "$WS" assess-panel --objective-id obj-01
 python3 "$CLI" --workspace "$WS" board-meeting --objective-id obj-01
 
@@ -219,19 +225,20 @@ python3 "$CLI" --workspace "$WS" draft-plan \
   --deliverable "Daily Quality Report" \
   --kpi '{"name": "Regression Pass Rate", "target": "100.0", "unit": "%"}' \
   --criterion "Regression Pass Rate == 100.0%" \
-  --max-iterations 2 --time-limit 300 --budget-limit 5.0
+  --max-iterations 2 --time-limit-seconds 300 --budget-limit-usd 5.0
 
-# 4. Phase 05 — Explicit Owner Approval Gate (execution fails closed before this step)
+# 4. Phase 05 — Explicit Human Owner Approval Gate (AI roles & ambiguous phrases rejected)
 python3 "$CLI" --workspace "$WS" owner-decision \
-  --objective-id obj-01 --decision "APPROVE" --owner-name "Ahmed Alansari"
+  --objective-id obj-01 --decision "APPROVE" --owner "Ahmed Alansari"
 
-# 5. Execute PDCA Cycle & Generate Reports
+# 5. Execute Live Measured PDCA Cycle & Generate Full Historical Report
+# (Use --dry-run for unverified walk-through; live mode requires --metrics-file inside $WS)
 python3 "$CLI" --workspace "$WS" run-cycle --objective-id obj-01 --dry-run
 python3 "$CLI" --workspace "$WS" report --objective-id obj-01 \
   --type final-completion-report --output "$WS/reports/final-completion-report.md"
 ```
 
-See [docs/getting-started.md](docs/getting-started.md) for the full walkthrough.
+See [docs/getting-started.md](docs/getting-started.md) for preparing verified `--live --metrics-file` telemetry and SHA-256 artifact checksums.
 
 ---
 
@@ -242,18 +249,18 @@ Three runnable, non-sensitive demonstrations live under [`examples/`](examples/R
 | Demo | Focus | Command |
 | :--- | :--- | :--- |
 | [01 — Software Quality Improvement](examples/01_software_quality_improvement/README.md) | 2-cycle unit test, static lint, and coverage remediation | `python3 examples/01_software_quality_improvement/run_demo.py` |
-| [02 — Data Quality Monitoring](examples/02_data_quality_monitoring/README.md) | Schema completeness, duplicate ID detection, and domain checks | `python3 examples/02_data_quality_monitoring/run_demo.py` |
+| [02 — Data Quality Monitoring](examples/02_data_quality_monitoring/README.md) | Schema completeness, duplicate ID detection, and verified finding closure | `python3 examples/02_data_quality_monitoring/run_demo.py` |
 | [03 — AI Output Evaluation](examples/03_ai_output_evaluation/README.md) | Owner `REJECT` on `v1` → board revision `v2` → LLM groundedness & refusal PDCA loop | `python3 examples/03_ai_output_evaluation/run_demo.py` |
 
-Multilingual intake supports English, Modern Standard Arabic, Gulf Arabic dialects, mixed Arabic-English, and informal requests (including Arabic-Indic numerals and colloquial approvals/rejections) via [Multilingual Intake](skills/qualityboard-ai/references/multilingual-intake.md) and `scripts/multilingual.py`, while persisting strictly English deliverables.
+Multilingual intake supports English, Modern Standard Arabic, Gulf Arabic dialects, mixed Arabic-English, and informal requests across all CLI intake and decision fields via [Multilingual Intake](skills/qualityboard-ai/references/multilingual-intake.md) and `scripts/multilingual.py`, requiring explicit clarification on hedged phrases while persisting strictly English deliverables.
 
 ---
 
 ## Scheduling Requirements
 
 - **`SKILL.md` alone does not execute persistent background schedules.**
-- QualityBoard AI supports `single`, `manual`, `daily`, `weekly`, and `custom` recurrence configurations and provides opt-in configuration generators (`schedule-guide`) for **Windows Task Scheduler** (`schtasks`) and **POSIX `cron`**.
-- Background tasks are **never auto-registered**. Scheduled triggers still enforce Owner approval gates, iteration/time/budget limits, and atomic duplicate-execution locks. See [docs/scheduling.md](docs/scheduling.md).
+- QualityBoard AI supports `single`, `manual`, `daily`, `weekly`, and `custom` recurrence (`--custom-hours`, preserving multi-day intervals like `48h` / `72h` via `0 8 */2 * *`, Windows `/SC DAILY /MO 2`, and `systemd` `OnUnitActiveSec=48h` without silent truncation).
+- Background tasks are **never auto-registered**. Generated triggers pin `--enforce-frequency` and `--enforce-custom-hours` to prevent silent cadence drift while enforcing Owner approval gates and atomic duplicate locks. See [docs/scheduling.md](docs/scheduling.md).
 
 ---
 
@@ -262,17 +269,18 @@ Multilingual intake supports English, Modern Standard Arabic, Gulf Arabic dialec
 All workflow state is persisted locally in `<workspace>/.qualityboard/qualityboard.db` (SQLite `WAL` mode, foreign keys enforced) across 12 tables: `objectives`, `executive_assessments`, `board_meetings`, `action_plans`, `approval_records`, `pdca_cycles`, `kpi_history`, `risk_register`, `quality_findings`, `execution_evidence`, `audit_log`, and `schema_migrations`.
 
 - Runtime databases and `.qualityboard/` directories are excluded via [`.gitignore`](.gitignore) and never committed to GitHub.
-- Crash/interruption recovery (`recover --objective-id <id>`) safely reconciles interrupted PDCA phases and clears stale locks without duplicating runs or losing KPI history.
+- Crash/interruption recovery (`recover --objective-id <id>`) reconciles interrupted PDCA phases and clears stale locks without losing historical versions, open/resolved findings, or KPI history.
 
 ---
 
 ## Security and Governance Safeguards
 
-- **Fail-Closed Owner Approval Gates:** Version-matched `APPROVE` required before `DO`; silence or ambiguity is rejected.
-- **Non-Destructive Defaults:** Supports `--read-only` (blocks all `DO` execution) and `--dry-run`.
+- **Fail-Closed Human Owner Approval Gates:** Version-matched `APPROVE` required before `DO`; AI role/agent self-approvals, silence, and ambiguous/hedged phrasing are rejected; optional `QUALITYBOARD_OWNER_SECRET` HMAC/secret and `QUALITYBOARD_REQUIRE_HUMAN_TTY=1` authentication supported.
+- **Host-Level PreToolUse Hooks:** Opt-in `scripts/pretool_guard.py` hook prevents pre-approval CLI runs, live runs lacking `--metrics-file`, AI self-approval, and raw `sqlite3` DB manipulation in Antigravity and Claude Code.
+- **Measurement & Dry-Run Integrity:** Live cycles require empirical metrics (`--metrics-file` / callable) and verified workspace SHA-256 artifact checksums; `--dry-run` records `SIMULATED_DRY_RUN` (`verified=False`) and never completes an objective or auto-closes findings.
 - **Path & Symlink Confinement:** `resolve_safe_path()` prevents directory traversal and outside symlink escapes.
-- **Prompt-Injection Defense:** High-risk gate-bypass, role-spoofing, and destructive shell directives are blocked; medium-risk patterns are sanitized and logged to the CRO Risk Register.
-- **Secret Redaction & Tamper-Evident Audit Chain:** Credentials/tokens are masked before DB or report writes; `audit_log` rows are SHA-256 hash-chained (`verify_audit_chain()`).
+- **Hardened Prompt-Injection Defense:** NFKC/zero-width/bidi stripping, decoded Base64 payload checks, HTML-comment and role-prefix detection, plus checksummed `wrap_untrusted_data()` data sandboxing.
+- **Expanded Secret Redaction & Tamper-Evident Audit Chain:** Redacts Anthropic, OpenAI, Google, GitHub, AWS, Slack, JWT, Bearer, URI credentials, PEM keys, and generic secrets before DB/report writes; `audit_log` rows are SHA-256 hash-chained (`verify_audit_chain()`).
 
 See [SECURITY.md](SECURITY.md) and [docs/security.md](docs/security.md).
 
@@ -292,22 +300,25 @@ Verification commands executed on `development/v1.0.0` (Python `3.12.3` / `3.12.
 
 | Check | Command | Status | Observed Result |
 | :--- | :--- | :--- | :--- |
-| Automated Test Suite (`tests/`) | `pytest tests/ -v` | **PASSED** | All unit, security, multilingual, license, CLI, and 3 demo E2E tests passed |
-| Agent Skills Spec Compliance | `python3 skills/qualityboard-ai/scripts/validate_skill.py skills/qualityboard-ai --json` | **PASSED** | `"valid": true`, `0` errors |
-| Antigravity Subagent Delegation | 4 parallel `invoke_subagent` runs (`CEO`, `CQO`, `CTO`, `CRO`) in `/tmp` | **PASSED** | 4 isolated assessments persisted (`execution_mode=subagent`), Board Meeting & audit chain verified |
+| Automated Test Suite (`tests/`) | `pytest tests/ -v` | **PASSED** | `39 passed` across unit, security, PreToolUse hook, multilingual, license, CLI, and demo regression tests |
+| Agent Skills Spec & Manifest Check | `python3 skills/qualityboard-ai/scripts/validate_skill.py skills/qualityboard-ai --json` | **PASSED** | `"valid": true`, `0` errors (`agents/openai.yaml` + canonical manifest validated) |
+| Installer Parity Verification | `install.py --install-hooks` + `--verify-only` in `/tmp/qa_e2e_verify` | **PASSED** | `32` files SHA-256 matched across `.agents/skills/` and `.claude/skills/` |
+| Controlled Calculator E2E & Subagents | 4 isolated `self` subagents (`CEO`, `CQO`, `CTO`, `CRO`) + live `unittest` PDCA cycles | **PASSED** | Plan v1 `REJECT` → v2 `APPROVE` (secret-verified) → Cycle 1 `FAIL` (`FND-01-01` `OPEN`) → Pause/Resume → Crash Recovery → Cycle 2 `PASS` (`VERIFIED_RESOLVED` → `COMPLETED`) |
+| Standalone Synthetic Demos | `examples/01..03/run_demo.py` | **PASSED** | All 3 demos transitioned findings to `VERIFIED_RESOLVED` (`audit_chain_verified: true`) |
 | Release ZIP Packaging | `python3 installers/package_release.py --json` | **PASSED** | Deterministic ZIP archive + SHA-256 generated (`dist/` gitignored) |
-| Live Antigravity Fresh-Session Auto-Discovery | `list_skills` / `lookup_skill` in remote sandbox | **NOT TESTED** | Mid-session remote provider snapshot did not reload `.agents/skills/` dynamically |
-| Live OpenAI Codex Runtime | N/A | **NOT TESTED** | `codex` CLI unavailable in VM (installer & `openai.yaml` passed) |
-| Live Anthropic Claude Code Runtime | N/A | **NOT TESTED** | `claude` CLI unavailable in VM (installer & `SKILL.md` passed) |
+| Mid-Session Remote Discovery Check | `list_skills` / `lookup_skill` in isolated subagent | **FAILED** | Remote VM provider snapshot loaded at boot (`skill not found`); fresh desktop restart `NOT TESTED` |
+| Live OpenAI Codex CLI Runtime | N/A | **NOT TESTED** | `codex` CLI binary not installed on VM (`agents/openai.yaml` & install parity passed) |
+| Live Anthropic Claude Code CLI Runtime | N/A | **NOT TESTED** | `claude` CLI binary not installed on VM (`SKILL.md`, hook JSON & install parity passed) |
 
 ---
 
 ## Known Limitations
 
-1. **Host Scheduling Dependency:** Background recurrence requires an external OS scheduler (`schtasks`, `cron`, `systemd`) or agent scheduler; `SKILL.md` does not run background processes on its own.
-2. **Subagent Availability Varies by Host:** Hosts without isolated subagent delegation fall back to sequential simulated assessments (`execution_mode=simulated_independent`) with mandatory disclosure.
-3. **CLI Multilingual Translation:** When passing raw Arabic text straight to `qualityboard_cli.py intake`, supply `--english-translation` (as instructed in `SKILL.md`) for full narrative English translation; otherwise the Python fallback normalizer records English domain/frequency/priority metadata only.
-4. **Pending Live Codex & Claude Code Runs:** Live runtime invocation on OpenAI Codex and Anthropic Claude Code remains `NOT TESTED` until run in those respective CLIs.
+1. **Host Scheduling Dependency:** Background recurrence requires an external OS scheduler (`schtasks`, `cron`, `systemd`) or agent runtime; `SKILL.md` does not run background daemons autonomously.
+2. **Same-UID Host Boundary:** In hosts without `PreToolUse` hooks (such as OpenAI Codex) or when shell processes execute as the exact same OS user outside hook interception, hard enforcement against direct disk access requires configuring `QUALITYBOARD_OWNER_SECRET` or OS-level user isolation.
+3. **Subagent Availability Varies by Host:** Hosts without isolated subagent delegation fall back to grounded simulated evaluations (`execution_mode=simulated_independent`) with mandatory disclosure.
+4. **CLI Multilingual Translation:** When passing raw Arabic text straight to `qualityboard_cli.py`, all fields normalize safely to English; supplying `--english-translation` provides full idiomatic narrative prose rather than keyword glosses.
+5. **Unverified External CLI Runtimes:** Live execution in OpenAI Codex CLI, Anthropic Claude Code CLI, and fresh Antigravity desktop startup remains `NOT TESTED` until run in those environments.
 
 ---
 

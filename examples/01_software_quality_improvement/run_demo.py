@@ -27,7 +27,9 @@ def run_demo(workspace_dir: Path | None = None) -> dict[str, Any]:
         shutil.rmtree(ws)
     ws.mkdir(parents=True, exist_ok=True)
 
-    metrics_file = DEMO_DIR / "sample_metrics.json"
+    src_metrics = DEMO_DIR / "sample_metrics.json"
+    metrics_file = ws / "sample_metrics.json"
+    shutil.copy2(src_metrics, metrics_file)
     metrics_data = json.loads(metrics_file.read_text(encoding="utf-8"))
     metrics_sha = sha256_file(metrics_file)
 
@@ -60,7 +62,7 @@ def run_demo(workspace_dir: Path | None = None) -> dict[str, Any]:
             "lint_violations == 0",
             "line_coverage_pct >= 90.0",
         ],
-        dry_run=True,
+        dry_run=False,
     )
 
     # Phase 02: Independent Executive Assessments (Simulated fallback explicitly disclosed)
@@ -114,7 +116,7 @@ def run_demo(workspace_dir: Path | None = None) -> dict[str, Any]:
                 {
                     "evidence_type": "telemetry_snapshot",
                     "description": f"Synthetic service metrics iteration {iteration}",
-                    "artifact_path": "examples/01_software_quality_improvement/sample_metrics.json",
+                    "artifact_path": "sample_metrics.json",
                     "checksum_sha256": metrics_sha,
                     "verified": True,
                 }
