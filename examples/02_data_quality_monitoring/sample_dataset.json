@@ -1,0 +1,19 @@
+{
+  "dataset_name": "synthetic_inventory_events",
+  "note": "Synthetic non-sensitive records simulating data quality batch checks.",
+  "required_fields": ["event_id", "sku", "quantity", "status"],
+  "batches": {
+    "1": [
+      {"event_id": "EVT-1001", "sku": "SKU-A1", "quantity": 10, "status": "VALID"},
+      {"event_id": "EVT-1001", "sku": "SKU-A1", "quantity": 10, "status": "VALID"},
+      {"event_id": "EVT-1002", "sku": null, "quantity": 5, "status": "VALID"},
+      {"event_id": "EVT-1003", "sku": "SKU-C3", "quantity": -2, "status": "UNKNOWN"}
+    ],
+    "2": [
+      {"event_id": "EVT-2001", "sku": "SKU-A1", "quantity": 10, "status": "VALID"},
+      {"event_id": "EVT-2002", "sku": "SKU-B2", "quantity": 5, "status": "VALID"},
+      {"event_id": "EVT-2003", "sku": "SKU-C3", "quantity": 12, "status": "VALID"},
+      {"event_id": "EVT-2004", "sku": "SKU-D4", "quantity": 7, "status": "VALID"}
+    ]
+  }
+}
