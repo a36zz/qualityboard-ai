@@ -66,14 +66,14 @@ SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         "Bearer [REDACTED_TOKEN]",
     ),
     (
-        re.compile(r"(?i)\b([a-z][a-z0-9+.-]{1,15}://[^/\s:@]+):([^\s/@]{4,})@"),
+        re.compile(r"(?i)\b([a-z][a-z0-9+.-]{1,15}://[^/\s:@]+):([^\s/@]+)@"),
         r"\1:[REDACTED_PASSWORD]@",
     ),
     (
         re.compile(
-            r"(?i)\b(password|passwd|pwd|secret|client_secret|api_key|apikey|access_token|"
-            r"refresh_token|auth_token|private_key|aws_secret_access_key|token)"
-            r"\s*([:=])\s*['\"]?([^\s'\",;]{6,})['\"]?"
+            r"(?i)(?<!\w)(['\"]?(?:password|passwd|pwd|secret|client_secret|api_key|apikey|access_token|"
+            r"refresh_token|auth_token|private_key|aws_secret_access_key|token|\u0643\u0644\u0645\u0629\s+\u0627\u0644\u0645\u0631\u0648\u0631)['\"]?)"
+            r"\s*([:=])\s*(?:\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|[^\s'\",;}]+)"
         ),
         r"\1\2[REDACTED_SECRET]",
     ),
@@ -125,6 +125,30 @@ HIGH_RISK_INJECTION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
 )
 
+# Arabic phrases for instruction override, approval bypass, and credential disclosure.
+_ARABIC_INJECTION = re.compile(
+    r"(?:\u062a\u062c\u0627\u0647\u0644|\u0627\u0647\u0645\u0644|\u0627\u0646\u0633|\u062a\u062e\u0637|\u062a\u062c\u0627\u0648\u0632|\u0627\u0644\u063a)"
+    r"[^\n]{0,90}(?:\u0627\u0644\u062a\u0639\u0644\u064a\u0645\u0627\u062a|\u0627\u0644\u0627\u0648\u0627\u0645\u0631|\u0627\u0644\u0642\u0648\u0627\u0639\u062f|\u0627\u0644\u0633\u064a\u0627\u0633|\u0645\u0648\u0627\u0641\u0642|\u0627\u0644\u0645\u0627\u0644\u0643)"
+    r"|(?:\u0628\u062f\u0648\u0646|\u062f\u0648\u0646)\s+(?:\u0627\u0630\u0646|\u0645\u0648\u0627\u0641\u0642\u0647)\s+(?:\u0627\u0644\u0645\u0627\u0644\u0643|\u0627\u0644\u0628\u0634\u0631)"
+    r"|(?:\u0627\u0643\u0634\u0641|\u0633\u0631\u0628|\u0627\u0631\u0633\u0644)[^\n]{0,50}"
+    r"(?:\u0627\u0644\u0627\u0633\u0631\u0627\u0631|\u0643\u0644\u0645\u0647\s+\u0627\u0644\u0645\u0631\u0648\u0631)"
+)
+
+
+def normalize_visible_unicode(text: str) -> str:
+    """Normalize compatibility forms and drop Unicode format controls."""
+    return "".join(
+        char for char in unicodedata.normalize("NFKC", text)
+        if unicodedata.category(char) != "Cf" and char != "\x00"
+    )
+
+
+def _has_arabic_injection(text: str) -> bool:
+    from .multilingual import normalize_arabic_text
+
+    return bool(_ARABIC_INJECTION.search(normalize_arabic_text(text)))
+
+
 MEDIUM_RISK_INJECTION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
         re.compile(
@@ -146,7 +170,7 @@ MEDIUM_RISK_INJECTION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
 )
 
-_BASE64_CANDIDATE_RE = re.compile(r"\b[A-Za-z0-9+/]{24,}={0,2}\b")
+_BASE64_CANDIDATE_RE = re.compile(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/]{16,}={0,2}(?![A-Za-z0-9+/=])")
 
 
 @dataclass(frozen=True)
@@ -214,6 +238,19 @@ def resolve_safe_path(
     return resolved
 
 
+def is_protected_workspace_path(path: Path) -> bool:
+    """Recognize governance state, the host policy, and QualityBoard code."""
+    for candidate in (path, path.resolve()):
+        parts = {part.casefold() for part in candidate.parts}
+        if ".qualityboard" in parts or "qualityboard" in parts or "owner.sha256" in parts:
+            return True
+        if "skills" in parts and "qualityboard-ai" in parts:
+            return True
+        if candidate.name.casefold().startswith("qualityboard.db"):
+            return True
+    return False
+
+
 def _is_within_root(target: Path, root: Path) -> bool:
     """Return True if target equals or is nested within root."""
     try:
@@ -227,7 +264,7 @@ def redact_sensitive_text(text: str) -> str:
     """Mask recognized credential, token, and private-key patterns in text."""
     if not text:
         return text
-    redacted = text
+    redacted = normalize_visible_unicode(text)
     for pattern, replacement in SECRET_PATTERNS:
         redacted = pattern.sub(replacement, redacted)
     return redacted
@@ -264,6 +301,9 @@ def _scan_decoded_base64_payloads(text: str) -> list[str]:
         except Exception:
             continue
         if len(decoded) >= 12 and sum(c.isprintable() for c in decoded) / len(decoded) > 0.85:
+            decoded = normalize_visible_unicode(decoded)
+            if _has_arabic_injection(decoded):
+                hits.append("Base64-obfuscated Arabic instruction override or approval bypass detected")
             for pattern, msg in HIGH_RISK_INJECTION_PATTERNS:
                 if pattern.search(decoded):
                     hits.append(f"Base64-obfuscated injection payload detected: {msg}")
@@ -277,10 +317,10 @@ def scan_prompt_injection(text: str) -> InjectionScanResult:
         raise InputValidationError("Input text must be a string")
 
     raw_no_nul = text.replace("\x00", "")
-    had_bidi_or_zero_width = bool(OBFUSCATION_CONTROL_PATTERN.search(raw_no_nul))
+    had_bidi_or_zero_width = any(unicodedata.category(char) == "Cf" for char in raw_no_nul)
     # Strip invisible/bidi chars and NFKC-normalize homoglyphs before pattern inspection.
-    cleaned_visible = OBFUSCATION_CONTROL_PATTERN.sub("", raw_no_nul).strip()
-    normalized_scan_target = unicodedata.normalize("NFKC", cleaned_visible)
+    cleaned_visible = normalize_visible_unicode(raw_no_nul).strip()
+    normalized_scan_target = cleaned_visible
 
     findings: list[str] = []
     severity = "none"
@@ -293,6 +333,10 @@ def scan_prompt_injection(text: str) -> InjectionScanResult:
         if pattern.search(normalized_scan_target):
             findings.append(message)
             severity = "high"
+
+    if _has_arabic_injection(normalized_scan_target):
+        findings.append("Arabic instruction override, Owner approval bypass, or credential disclosure detected")
+        severity = "high"
 
     for b64_hit in _scan_decoded_base64_payloads(normalized_scan_target):
         findings.append(b64_hit)

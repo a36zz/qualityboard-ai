@@ -29,3 +29,5 @@ python3 examples/03_ai_output_evaluation/run_demo.py
 ```
 
 By default, each demo writes isolated runtime SQLite databases and generated Markdown reports into `.demo_output/` (gitignored) inside its directory, or into any `--workspace` path you pass.
+
+Run the demos from a trusted Owner terminal with the [host Owner policy](../docs/security.md) configured. They present the proposed plan and pause for Owner approval. Their measurements use synthetic inputs.

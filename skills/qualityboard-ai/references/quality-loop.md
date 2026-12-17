@@ -27,6 +27,6 @@ Before every PDCA cycle starts, `QualityBoardEngine.execute_pdca_cycle()` determ
 
 ## 4. Recurrence Scheduling, Controls, and Recovery
 
-- **Supported Modes:** `single`, `manual`, `daily`, `weekly`, `custom` (supporting any `custom_interval_hours >= 1`, including multi-day intervals like `48h` / `72h` via `0 8 */days * *`, Windows `/SC DAILY /MO days`, or `systemd` `OnUnitActiveSec` without silent clamping).
+- **Supported Modes:** `single`, `manual`, `daily`, `weekly`, `custom` (supporting any `custom_interval_hours >= 1`, including multi-day intervals like `48h` / `72h` via Windows repeating time triggers or systemd `OnUnitActiveSec`).
 - **Scheduling Honesty:** `SKILL.md` does not run background daemons by itself. Use `schedule-guide --frequency ... --custom-hours ... --metrics-file ...` to inspect host scheduler commands. Never auto-register background tasks.
 - **Controls & Recovery:** Supports `pause`, `resume`, `stop`, `emergency-stop`, and `recover` for interrupted cycles while preserving full multi-version history.

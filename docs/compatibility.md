@@ -18,7 +18,7 @@ QualityBoard AI maintains **one canonical implementation** inside `skills/qualit
 ## 2. Host Enforcement Capability Differences
 
 - **Antigravity & Claude Code (`--install-hooks`):** Support deterministic `PreToolUse` command guards via [pretool_guard.py](../skills/qualityboard-ai/scripts/pretool_guard.py), intercepting pre-approval `run-cycle`, missing `--metrics-file` live runs, AI actor impersonation, and direct `sqlite3` database tampering when hooks are active.
-- **OpenAI Codex:** Does **not** expose workspace `hooks.json` `PreToolUse` hooks; relies on `governance.py` state enforcement, `QUALITYBOARD_OWNER_SECRET`, or OS user separation.
+- **OpenAI Codex:** The installer configures discovery. The host enforces sandbox and tool policy. See [Security Architecture](security.md) for Owner verification and isolation.
 
 ---
 

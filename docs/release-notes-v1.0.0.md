@@ -19,7 +19,7 @@ QualityBoard AI v1.0.0 delivers a canonical cross-platform Agent Skills package 
    - Removed synthetic default KPI auto-PASS stubs; real execution requires `--live --metrics-file <json>` or a verified Python evaluator producing workspace-confined SHA-256 artifact checksums.
    - Dry-run runs permanently record `SIMULATED_DRY_RUN` (`verified=False`) and never advance objectives to `COMPLETED`.
 2. **Strengthened Human Owner Gate & Host Guards:**
-   - Rejects AI actor/channel self-approvals, requires unambiguous confirmation phrases (flagging hedged or unclear phrases for clarification), and supports `QUALITYBOARD_OWNER_SECRET` (secret or HMAC-SHA256) plus `QUALITYBOARD_REQUIRE_HUMAN_TTY=1` interactive confirmation.
+   - Approval requires a host-pinned Owner credential. See [Security Architecture](security.md).
    - Adds opt-in `PreToolUse` hook script ([pretool_guard.py](../skills/qualityboard-ai/scripts/pretool_guard.py)) and Antigravity / Claude hook templates (`--install-hooks`).
 3. **Verified Quality Finding Closure & Complete Historical Lineage:**
    - `OPEN` quality findings transition to `VERIFIED_RESOLVED` exclusively when a non-dry-run cycle passes the corresponding KPI with verified SHA-256 evidence.

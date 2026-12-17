@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from conftest import SKILL_ROOT
+from conftest import TEST_OWNER_SECRET, SKILL_ROOT
 from scripts.governance import (
     GovernanceAuthorizationError,
     GovernanceLimitError,
@@ -69,6 +69,7 @@ def _create_approved_objective(
         decision_input="APPROVE",
         owner_name="Ahmed Alansari",
         rationale="Approved for automated verification.",
+        owner_secret=TEST_OWNER_SECRET,
     )
     return engine
 
@@ -271,7 +272,7 @@ def test_rejected_plan_handling_and_revision_workflow(tmp_path: Path) -> None:
         acceptance_criteria=["Coverage >= 95%"],
     )
     assert plan_v2["version"] == 2
-    engine.record_owner_decision(objective_id="reject-01", decision_input="APPROVE", rationale="v2 accepted")
+    engine.record_owner_decision(objective_id="reject-01", decision_input="APPROVE", rationale="v2 accepted", owner_secret=TEST_OWNER_SECRET)
     # Real execution without measurement input raises GovernanceWorkflowError
     with pytest.raises(GovernanceWorkflowError, match="empirical measurements"):
         engine.execute_pdca_cycle("reject-01")
@@ -353,7 +354,7 @@ def test_pause_resume_stop_and_emergency_stop(tmp_path: Path) -> None:
     with pytest.raises(GovernanceAuthorizationError, match="PAUSED"):
         engine.execute_pdca_cycle("ctl-01")
 
-    engine.resume_execution("ctl-01", reason="Maintenance complete")
+    engine.resume_execution("ctl-01", reason="Maintenance complete", owner_secret=TEST_OWNER_SECRET)
     engine.execute_pdca_cycle("ctl-01")
 
     engine.emergency_stop("ctl-01", reason="Anomalous output")
@@ -372,7 +373,20 @@ def test_pause_resume_stop_and_emergency_stop(tmp_path: Path) -> None:
 
 
 def test_full_cli_workflow_subprocess(tmp_path: Path) -> None:
-    cli = str(SKILL_ROOT / "scripts" / "qualityboard_cli.py")
+    from scripts.governance import OWNER_POLICY_PATH
+
+    launcher = tmp_path / "qb_cli_test.py"
+    launcher.write_text(
+        "import sys\n"
+        f"sys.path.insert(0, {str(SKILL_ROOT)!r})\n"
+        "from pathlib import Path\n"
+        "from scripts import governance\n"
+        f"governance.OWNER_POLICY_PATH = Path({str(OWNER_POLICY_PATH)!r})\n"
+        "from scripts.qualityboard_cli import main\n"
+        "raise SystemExit(main())\n",
+        encoding="utf-8",
+    )
+    cli = str(launcher)
     ws = str(tmp_path / "cli_ws")
 
     def run_cli(*args: str) -> dict[str, Any]:
@@ -442,6 +456,8 @@ def test_full_cli_workflow_subprocess(tmp_path: Path) -> None:
         "APPROVE",
         "--rationale",
         "CLI approved",
+        "--owner-secret",
+        TEST_OWNER_SECRET,
     )
     assert dec["decision"] == "APPROVE"
 
@@ -544,7 +560,7 @@ def test_all_ten_reports_generate_cleanly_with_cli_and_scheduler_guidance(tmp_pa
         cli_script_path=SKILL_ROOT / "scripts" / "qualityboard_cli.py",
     )
     assert sched["auto_registered"] is False
-    assert "schtasks /Create" in sched["windows_task_scheduler"]
+    assert "Register-ScheduledTask" in sched["windows_task_scheduler"]
     assert "0 8 * * *" in sched["posix_cron"]
 
     # Smoke-test CLI status command
@@ -671,7 +687,7 @@ def test_ai_self_approval_blocked_and_owner_secret_hmac_enforced(
             approval_channel="ai_agent",
         )
 
-    monkeypatch.setenv("QUALITYBOARD_OWNER_SECRET", "owner-top-secret-key")
+    monkeypatch.setenv("QUALITYBOARD_OWNER_SECRET", TEST_OWNER_SECRET)
     with pytest.raises(GovernanceAuthorizationError, match="Owner secret verification failed"):
         engine.record_owner_decision(
             objective_id="auth-01",
@@ -680,7 +696,8 @@ def test_ai_self_approval_blocked_and_owner_secret_hmac_enforced(
             owner_secret="wrong-secret",
         )
 
-    valid_hmac = compute_hmac_tag("owner-top-secret-key", "auth-01:1:APPROVE")
+    challenge_hash = engine.store.get_latest_plan("auth-01")["approval_challenge_hash"]
+    valid_hmac = compute_hmac_tag(TEST_OWNER_SECRET, f"auth-01:1:APPROVE:{challenge_hash}")
     dec = engine.record_owner_decision(
         objective_id="auth-01",
         decision_input="APPROVE",
@@ -701,9 +718,10 @@ def test_multiday_custom_scheduling_and_recurrence_drift_prevention(tmp_path: Pa
         custom_interval_hours=48,
         metrics_file="metrics/latest.json",
     )
-    assert "0 8 */2 * *" in sched_48["posix_cron"]
+    assert sched_48["cron_supported"] is False
+    assert "*/2 " not in sched_48["posix_cron"]
     assert "*/23" not in sched_48["posix_cron"]
-    assert "/SC DAILY /MO 2" in sched_48["windows_task_scheduler"]
+    assert "<Interval>PT48H</Interval>" in sched_48["windows_task_scheduler"]
     assert "OnUnitActiveSec=48h" in sched_48["systemd_timer"]
     assert "--enforce-custom-hours 48" in sched_48["execution_command"]
 
@@ -801,6 +819,7 @@ def test_dynamic_executive_deliberation_and_full_history_in_final_report(tmp_pat
     eng_a.record_owner_decision(
         objective_id="hist-alpha",
         decision_input="APPROVE",
+        owner_secret=TEST_OWNER_SECRET,
         owner_name="Ahmed Alansari",
         rationale="v2 addresses rollback requirements.",
     )

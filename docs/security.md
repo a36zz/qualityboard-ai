@@ -1,43 +1,28 @@
-# Security Architecture & Host-Level Enforcement Boundaries
+# Security Architecture and Host Enforcement
 
-QualityBoard AI implements defense-in-depth across host-level hook guards (where supported by the host runtime), deterministic Python state-machine enforcement, SQLite integrity, and input/secret hardening.
+## Mandatory Owner approval
 
----
+Live and dry-run cycles require a credential-verified approval for the active plan ID and version. Legacy approvals remain in the audit history and require fresh approval. Resume requires the Owner credential and a previously approved active plan. Material changes require a new plan version and approval.
 
-## 1. Threat Model & Implemented Controls
+The host administrator provisions a verifier containing the 64 hexadecimal digits of the SHA-256 digest of a private, high-entropy Owner credential. Generate at least 32 random bytes, encode them as printable text, and hash the exact UTF-8 text without a trailing newline. Grant write access to trusted administrators only, including on parent directories.
 
-| Security Domain | Mechanism | Module / Artifact |
-| :--- | :--- | :--- |
-| **Owner Approval Gate** | Rejects AI/agent impersonation (`CEO`, `CQO`, `CTO`, `CRO`, `AI`, `AGENT`, `SUBAGENT`, etc.) and blocked autonomous channels; enforces `QUALITYBOARD_OWNER_SECRET` (secret or HMAC tag match), `QUALITYBOARD_REQUIRE_HUMAN_TTY=1` interactive TTY gate, and cryptographic `approval_challenge` token when enabled | `governance.py`, `security.py` |
-| **Host-Level PreToolUse Hooks** | Opt-in deterministic hook script inspecting shell tool payloads (`PreToolUse`) to block pre-approval `run-cycle`, live runs lacking `--metrics-file`, AI self-approval, and raw `sqlite3` tampering against `.qualityboard/qualityboard.db` | `scripts/pretool_guard.py`, `assets/hooks/antigravity-hooks.json`, `assets/hooks/claude-settings-hooks.json` |
-| **Measurement Integrity** | Removes all stubbed KPI auto-PASS logic; live cycles require `--metrics-file` or `kpi_evaluator` with workspace-confined SHA-256 checksums; `--dry-run` is permanently tagged `SIMULATED_DRY_RUN` (`verified=False`) | `governance.py`, `reports.py` |
-| **Prompt-Injection Defense** | `scan_prompt_injection()` with NFKC compatibility normalization + zero-width/bidi control character stripping, Base64 decoded payload scanning, HTML-comment/system-role spoofing detection, synonym coverage, and `wrap_untrusted_data()` checksummed delimiter sandboxing | `security.py`, `governance.py` |
-| **Sensitive Data Redaction** | Redacts Anthropic (`sk-ant-...`), OpenAI (`sk-...`), Google (`AIza...`, `ya29...`), GitHub (`ghp_/gho_/github_pat_...`), AWS (`AKIA/ASIA`), Slack (`xox...`), JWTs, Bearer tokens, URL basic-auth passwords, PEM private keys, and `password=/api_key=/secret=` assignments | `security.py`, `storage.py`, `reports.py` |
-| **Path Confinement** | `resolve_safe_path()` checks `Path.resolve()`, ancestor symlinks, and strict containment inside `workspace_root` | `security.py` |
-| **Concurrency & Tamper Audit** | `O_CREAT \| O_EXCL` `.lock` files (`ExecutionLock`) with PID/TTL metadata; sequential SHA-256 hash-chained `audit_log` verified by `verify_audit_chain()` | `security.py`, `storage.py` |
+| Host | Owner policy file |
+| --- | --- |
+| Linux and macOS | /etc/qualityboard/owner.sha256 |
+| Windows | ProgramData/QualityBoard/owner.sha256 on the Windows system drive |
 
----
+The Owner uses `owner-decision --objective-id <id> --owner "<name>" --interactive` in a trusted terminal and enters the credential at the hidden prompt. The engine rejects unavailable policies and incorrect credentials. A TTY and a caller-provided actor or channel label supply no authentication. An optional HMAC integration requires `QUALITYBOARD_OWNER_SECRET` to match the host verifier and a tag over `<objective_id>:<plan_version>:<APPROVE_or_RESUME>:<approval_challenge_hash>`. Keep the secret out of agent environments and logs. `QUALITYBOARD_REQUIRE_HUMAN_TTY=1` and `QUALITYBOARD_REQUIRE_CHALLENGE=1` add terminal and challenge checks.
 
-## 2. Optional Cryptographic Owner Verification
+## Host limits
 
-To strengthen approval isolation beyond workspace state checks, configure an environment secret held outside agent instructions:
+The opt-in PreToolUse guard handles events the host delivers. It denies agent-side Owner decisions and resumes regardless of language. It denies recognized shell wrappers, direct interpreter access, and direct access to protected code and database paths. Direct cycle commands are checked against the current approval and live telemetry requirements. Other tool actions can require interactive host authorization. Configure the host to enforce these decisions and verify matcher and tool routing in the target runtime. The installer generates Antigravity and Claude Code hook configurations. Codex installation provides skill discovery and leaves sandbox and tool policy to its host.
 
-```bash
-export QUALITYBOARD_OWNER_SECRET="your-private-owner-passphrase"
-# Optional strict interactive terminal & challenge checks:
-export QUALITYBOARD_REQUIRE_HUMAN_TTY=1
-export QUALITYBOARD_REQUIRE_CHALLENGE=1
-```
+Run production governance under a trusted OS account or service with exclusive write access to SQLite state, journals and locks, hook configuration, and installed engine code. Give agents only the authorized tools and workspace paths. An unrestricted same-user process can change local SQLite or engine code and forge approval records. Host administrators and Python running inside the trusted process are trusted. The hash-chained audit log can detect changes relative to an externally retained checkpoint. An unrestricted writer can replace the chain.
 
-When `QUALITYBOARD_OWNER_SECRET` is set, `owner-decision --decision APPROVE` requires either `--owner-secret <secret>` or an HMAC-SHA256 tag over `<objective_id>:<plan_version>:APPROVE` computed via `scripts.security.compute_hmac_tag()`.
+## Evidence and input handling
 
----
+The approved plan supplies each KPI's target, unit, and comparison. Every approved KPI must pass before completion. Missing measurements, invalid units or values, and missing or invalid evidence cannot produce PASS. A live PASS requires an on-disk workspace file and a matching SHA-256. Select the artifact by its workspace-relative `evidence_ref`. When exactly one measurement artifact is supplied, it can be associated implicitly. The metrics JSON is logged for traceability and cannot serve as its own evidence. Caller-supplied `status` and `verified` values carry no authority.
 
-## 3. Honest Disclosure: Host Enforcement Limitations
+A checksum verifies bytes. Measurement authenticity depends on trusted producers, workspace permissions, and the link between the observation and the artifact. A producer who controls both the claimed actual value and its evidence can fabricate both. Evaluator callbacks run trusted Python in the governance process. Dry runs record unverified simulations.
 
-QualityBoard AI documents all trust boundaries transparently:
-
-1. **Antigravity & Claude Code (`PreToolUse` Hooks):** When `--install-hooks` deploys `.agents/hooks.json` or `.claude/settings.json`, the host runtime evaluates `scripts/pretool_guard.py` before shell tool execution. However, if a user configures project hooks locally in Antigravity/Claude Code without organization-level policy enforcement, disabling or editing hook JSON files or running direct commands manually outside the agent remains under OS user permissions.
-2. **OpenAI Codex:** Codex uses `.agents/skills/` for skill discovery and does **not** support `hooks.json` `PreToolUse` interception. In Codex or plain shells, approval enforcement relies on `governance.py` state checks plus OS user isolation or `QUALITYBOARD_OWNER_SECRET`.
-3. **Same-UID Local Shell Access:** Any process running as the exact same OS user without container/VM sandboxing can theoretically access local workspace files directly on disk. Hard cryptographic enforcement against a malicious local process running as the same UID requires running QualityBoard storage under an isolated service user or requiring out-of-band HMAC signatures validated via `QUALITYBOARD_OWNER_SECRET`.
-4. **Never-Committed Secret Hygiene:** `.gitignore` ignores `.qualityboard/`, `runtime_state/`, `*.db`, `*.lock`, and test scratch outputs so runtime artifacts and private state never enter Git history.
+Injection detection covers common English and Arabic instruction overrides, approval bypasses, and encoded text. Redaction handles recognized credentials, including short password assignments. Keep external text untrusted even when a scan is clean.

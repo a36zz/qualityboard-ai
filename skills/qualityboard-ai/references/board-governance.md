@@ -24,5 +24,5 @@ This protocol governs how QualityBoard AI conducts executive deliberation and en
    - Render `strategic-action-plan` and `owner-approval-request`.
 5. **Phase 05 — Mandatory Human Owner Approval (`APPROVED` / `BOARD_REVISION_REQUIRED` / `PAUSED` / `CANCELLED`)**
    - Reject any approval attributed to AI role/agent names (`CEO`, `CQO`, `CTO`, `CRO`, `AI`, `AGENT`, `SUBAGENT`, etc.) or autonomous channels.
-   - When `QUALITYBOARD_OWNER_SECRET` or `QUALITYBOARD_REQUIRE_HUMAN_TTY=1` is set, enforce secret/HMAC verification and interactive TTY confirmation.
+   - The Owner approves from a trusted terminal using a host-pinned credential. Legacy approvals require fresh verification.
    - Never treat silence or ambiguous/hedged phrasing (`ok`, `noted`, `maybe`, `looks interesting`) as approval; raise clarification demand and log an audit event instead.

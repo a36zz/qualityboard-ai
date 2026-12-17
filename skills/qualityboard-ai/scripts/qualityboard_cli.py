@@ -40,9 +40,16 @@ def _emit(payload: dict[str, Any], *, as_json: bool) -> None:
         print(json.dumps(safe, indent=2, ensure_ascii=True))
 
 
+class StrictArgumentParser(argparse.ArgumentParser):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        kwargs.setdefault("allow_abbrev", False)
+        super().__init__(*args, **kwargs)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="qualityboard",
+        allow_abbrev=False,
         description="QualityBoard AI executive governance, approval gate, and PDCA quality loop CLI.",
     )
     parser.add_argument(
@@ -56,7 +63,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Emit machine-readable JSON output.",
     )
 
-    sub = parser.add_subparsers(dest="command", required=True)
+    sub = parser.add_subparsers(dest="command", required=True, parser_class=StrictArgumentParser)
 
     # intake
     p_intake = sub.add_parser("intake", help="Phase 01: Register a new governed objective.")
@@ -188,6 +195,8 @@ def build_parser() -> argparse.ArgumentParser:
     ):
         p_ctl = sub.add_parser(name, help=help_text)
         p_ctl.add_argument("--objective-id", required=True)
+        if name == "resume":
+            p_ctl.add_argument("--owner-secret", default=None)
         if name != "recover":
             p_ctl.add_argument("--reason", default=f"{name} invoked via CLI")
 
@@ -310,7 +319,7 @@ def main(argv: list[str] | None = None) -> int:
                 if not rationale:
                     rationale = input("Enter Owner rationale: ")
                 if owner_secret is None:
-                    owner_secret = getpass.getpass("Owner secret (leave blank if not configured): ") or None
+                    owner_secret = getpass.getpass("Owner credential (required for APPROVE and RESUME): ") or None
                 channel = "owner_tty_interactive"
             elif decision_text is None:
                 raise InputValidationError("--decision is required unless --interactive is supplied.")
@@ -341,7 +350,10 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "pause":
             res = engine.pause_execution(args.objective_id, reason=args.reason)
         elif args.command == "resume":
-            res = engine.resume_execution(args.objective_id, reason=args.reason)
+            secret = args.owner_secret
+            if secret is None and sys.stdin.isatty():
+                secret = getpass.getpass("Owner credential: ")
+            res = engine.resume_execution(args.objective_id, reason=args.reason, owner_secret=secret)
         elif args.command == "stop":
             res = engine.stop_execution(args.objective_id, reason=args.reason)
         elif args.command == "emergency-stop":

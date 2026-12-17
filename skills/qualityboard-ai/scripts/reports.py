@@ -10,6 +10,7 @@ from .security import (
     InputValidationError,
     find_arabic_script_issues,
     redact_sensitive_text,
+    is_protected_workspace_path,
     resolve_safe_path,
     utc_now_iso,
 )
@@ -149,7 +150,7 @@ def generate_report(
 
     plan_kpi_rows = (
         "\n".join(
-            f"| {k['name']} | {k['target']} | {k['unit']} |"
+            f"| {k['name']} | {k.get('operator', '==')} {k['target']} | {k['unit']} |"
             for k in (plan.get("kpis") or [])
         )
         or "| - | No KPIs defined | - |"
@@ -288,6 +289,8 @@ def generate_report(
     written_path: str | None = None
     if output_path is not None:
         safe_out = resolve_safe_path(engine.workspace_root, output_path, allow_missing=True)
+        if is_protected_workspace_path(safe_out) or safe_out == engine.store.db_path:
+            raise InputValidationError("Report output cannot overwrite QualityBoard state or installed code.")
         safe_out.parent.mkdir(parents=True, exist_ok=True)
         safe_out.write_text(rendered, encoding="utf-8")
         written_path = str(safe_out)

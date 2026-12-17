@@ -1,61 +1,30 @@
 #!/usr/bin/env python3
-"""Host-level PreToolUse governance guard for Antigravity and Claude Code hooks.
-
-Reads a PreToolUse JSON event from stdin and deterministically blocks:
-1. Autonomous AI self-approval via qualityboard_cli.py owner-decision.
-2. Live run-cycle execution when the target objective is not APPROVED in SQLite.
-3. Live run-cycle without --dry-run and without --metrics-file.
-4. Direct shell/sqlite3 tampering against .qualityboard/qualityboard.db.
-"""
+"""Conservative policy for tool events delivered by supported hosts."""
 
 from __future__ import annotations
 
+import argparse
 import json
-import os
 import re
 import shlex
+from contextlib import closing
 import sqlite3
 import sys
 from pathlib import Path
 from typing import Any
 
-SHELL_TOOL_NAMES = frozenset(
-    {
-        "run_command",
-        "execute_command",
-        "bash",
-        "shell",
-        "terminal",
-    }
-)
+SKILL_ROOT = Path(__file__).resolve().parents[1]
+if str(SKILL_ROOT) not in sys.path:
+    sys.path.insert(0, str(SKILL_ROOT))
 
-AI_ACTOR_NAMES = frozenset(
-    {
-        "CEO",
-        "CQO",
-        "CTO",
-        "CRO",
-        "AI",
-        "AGENT",
-        "ASSISTANT",
-        "BOT",
-        "SYSTEM",
-        "QUALITYBOARD",
-        "CLAUDE",
-        "CODEX",
-        "ANTIGRAVITY",
-        "SUBAGENT",
-    }
-)
+from scripts.governance import VERIFIED_OWNER_CHANNEL
+from scripts.qualityboard_cli import build_parser
+from scripts.security import is_protected_workspace_path
 
-
-def _extract_flag_value(tokens: list[str], flag: str) -> str | None:
-    for idx, tok in enumerate(tokens):
-        if tok == flag and idx + 1 < len(tokens):
-            return tokens[idx + 1]
-        if tok.startswith(f"{flag}="):
-            return tok.split("=", 1)[1]
-    return None
+SHELL_TOOLS = {"run_command", "execute_command", "exec_command", "bash", "shell", "terminal", "powershell"}
+READ_TOOLS = {"read", "glob", "grep", "read_file", "list_files", "view_file", "list_dir", "search_files"}
+READ_COMMANDS = {"cat", "ls", "head", "tail", "rg", "grep", "pwd", "stat", "wc", "sha256sum"}
+PYTHON = re.compile(r"python(?:3(?:\.\d+)?)?(?:\.exe)?$", re.IGNORECASE)
 
 
 def _emit(decision: str, reason: str, *, is_claude: bool) -> dict[str, Any]:
@@ -70,141 +39,134 @@ def _emit(decision: str, reason: str, *, is_claude: bool) -> dict[str, Any]:
     return {"decision": decision, "reason": reason}
 
 
-def evaluate_hook_event(payload: dict[str, Any]) -> dict[str, Any]:
-    """Evaluate a PreToolUse JSON payload and return host hook response dict."""
-    is_claude = "tool_name" in payload or "tool_input" in payload
-    if is_claude:
-        tool_name = str(payload.get("tool_name", ""))
-        args = payload.get("tool_input") or {}
-        cwd = str(payload.get("cwd") or ".")
-    else:
-        tool_call = payload.get("toolCall") or {}
-        tool_name = str(tool_call.get("name", ""))
-        args = tool_call.get("args") or {}
-        cwd = str(payload.get("cwd") or args.get("Cwd") or ".")
-
-    if tool_name.lower() not in SHELL_TOOL_NAMES:
-        return _emit("allow", "Non-shell tool call permitted by QualityBoard guard.", is_claude=is_claude)
-
-    command = str(
-        args.get("CommandLine")
-        or args.get("command")
-        or args.get("cmd")
-        or ""
-    ).strip()
-    if not command:
-        return _emit("allow", "Empty command ignored.", is_claude=is_claude)
-
+def _evaluate_shell(args: dict[str, Any], cwd: Path) -> tuple[str, str]:
+    command = args.get("CommandLine") or args.get("command") or args.get("cmd")
+    if not isinstance(command, str) or not command.strip():
+        return "deny", "Shell invocation has no inspectable command."
     try:
-        tokens = shlex.split(command)
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        lexer.commenters = ""
+        tokens = list(lexer)
     except ValueError:
-        tokens = command.split()
+        return "deny", "Shell invocation cannot be parsed safely."
+    if re.search(r"[\x00\r\n$(\x60]", command) or any(
+        token and all(char in "();<>|&" for char in token) for token in tokens
+    ):
+        return "deny", "Compound commands, substitutions, and redirections require a separate operator session."
 
-    cmd_head = Path(tokens[0]).name.lower() if tokens else ""
-    is_pytest_runner = cmd_head == "pytest" or (
-        cmd_head.startswith("python") and len(tokens) >= 3 and tokens[1] == "-m" and tokens[2] == "pytest"
-    )
+    program, *arguments = tokens
+    if PYTHON.fullmatch(Path(program).name) and arguments:
+        script = (cwd / arguments[0]).resolve()
+        if script != SKILL_ROOT / "scripts" / "qualityboard_cli.py":
+            return "deny", "Only the installed QualityBoard CLI is allowed as a Python tool invocation."
+        return _evaluate_cli(arguments[1:], cwd)
 
-    # Protect .qualityboard/qualityboard.db from direct raw sqlite3/rm/shell manipulation
-    if "qualityboard.db" in command and "qualityboard_cli.py" not in command and not is_pytest_runner:
-        if re.search(r"\b(sqlite3|rm|mv|cp|truncate|dd|chmod|chown|python3?\s+-c)\b", command):
-            return _emit(
-                "deny",
-                "Blocked direct manipulation of .qualityboard/qualityboard.db outside qualityboard_cli.py.",
-                is_claude=is_claude,
-            )
+    if any(is_protected_workspace_path(cwd / token) for token in tokens):
+        return "deny", "Direct shell access to QualityBoard state, policy, or installed code is blocked."
+    if Path(program).name in READ_COMMANDS:
+        # rg --pre launches another program. Recursive or alternate interpreters
+        # are intentionally excluded from the read-only list.
+        if any(token.startswith("--pre") for token in arguments):
+            return "deny", "External preprocessors are blocked."
+        return "allow", "Direct read-only command."
+    if Path(program).name in {"bash", "sh", "zsh", "dash", "fish", "pwsh", "powershell", "cmd",
+                              "env", "sudo", "eval", "exec", "source", ".", "xargs", "find",
+                              "node", "ruby", "perl", "sqlite3", "py"}:
+        return "deny", "Opaque shell wrappers, interpreters, and direct database commands are blocked."
+    return "ask", "An operator must authorize this shell command through the host."
 
-    if "qualityboard_cli" not in command:
-        return _emit("allow", "Command does not invoke QualityBoard CLI.", is_claude=is_claude)
 
-    # Enforce human-only owner-decision confirmation at host boundary
-    if "owner-decision" in tokens:
-        owner_val = (_extract_flag_value(tokens, "--owner") or "Owner").strip().upper()
-        channel_val = (_extract_flag_value(tokens, "--approval-channel") or "").strip().lower()
-        if owner_val in AI_ACTOR_NAMES or owner_val.startswith(("AI_", "AGENT_", "SUBAGENT", "BOARD_")):
-            return _emit(
-                "deny",
-                f"Blocked AI impersonation on owner-decision (--owner '{owner_val}').",
-                is_claude=is_claude,
-            )
-        if channel_val in {"ai", "ai_agent", "agent", "autonomous", "subagent", "simulated_panel"}:
-            return _emit(
-                "deny",
-                f"Blocked non-human approval channel '{channel_val}' on owner-decision.",
-                is_claude=is_claude,
-            )
-        # If unattended tool attempts APPROVE without host human-approval gate, ask user explicitly
-        decision_val = (_extract_flag_value(tokens, "--decision") or "").upper()
-        env_secret = os.environ.get("QUALITYBOARD_OWNER_SECRET", "").strip()
-        cli_secret = _extract_flag_value(tokens, "--owner-secret")
-        secret_verified_capable = bool(env_secret and cli_secret and cli_secret.strip())
-        if decision_val in {"APPROVE", "APPROVED", "YES", "LGTM"} and not secret_verified_capable:
-            return _emit(
-                "ask",
-                "Human Owner confirmation required before recording APPROVE via qualityboard_cli.py.",
-                is_claude=is_claude,
-            )
-        return _emit("allow", "Owner decision invocation verified.", is_claude=is_claude)
+def _evaluate_cli(arguments: list[str], cwd: Path) -> tuple[str, str]:
+    if any(flag in {"-h", "--help"} for flag in arguments):
+        return "deny", "Use the installed skill documentation for CLI usage."
+    try:
+        opts = build_parser().parse_args(arguments)
+    except (SystemExit, argparse.ArgumentError):
+        return "deny", "QualityBoard CLI arguments are invalid or ambiguous."
+    if opts.command in {"owner-decision", "resume"}:
+        return "deny", "Owner decisions and resume must run in the separate trusted Owner environment."
+    workspace = (cwd / opts.workspace).resolve()
+    if opts.command == "report" and opts.output and is_protected_workspace_path(workspace / opts.output):
+        return "deny", "QualityBoard reports cannot overwrite protected files."
+    if opts.command != "run-cycle":
+        return "allow", "Direct QualityBoard CLI invocation."
 
-    # Enforce Owner approval gate & empirical measurement gate prior to run-cycle
-    if "run-cycle" in tokens:
-        ws_arg = _extract_flag_value(tokens, "--workspace") or str(args.get("Cwd") or cwd)
-        obj_id = _extract_flag_value(tokens, "--objective-id")
-        if obj_id:
-            db_path = Path(ws_arg).expanduser().resolve(strict=False) / ".qualityboard" / "qualityboard.db"
-            if db_path.is_file():
-                try:
-                    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-                    row = conn.execute(
-                        "SELECT status, dry_run, active_plan_version FROM objectives WHERE id = ?",
-                        (obj_id,),
-                    ).fetchone()
-                    conn.close()
-                except sqlite3.Error as exc:
-                    return _emit(
-                        "deny",
-                        f"Unable to verify objective approval state safely in SQLite: {exc}",
-                        is_claude=is_claude,
-                    )
-                if row is not None:
-                    status, db_dry_run, active_ver = row
-                    if status != "APPROVED":
-                        return _emit(
-                            "deny",
-                            f"QualityBoard hook blocked run-cycle: objective '{obj_id}' status is '{status}' (expected 'APPROVED').",
-                            is_claude=is_claude,
-                        )
-                    plan_ok = int(active_ver or 0) >= 1
-                    if not plan_ok:
-                        return _emit(
-                            "deny",
-                            f"QualityBoard hook blocked run-cycle: objective '{obj_id}' has no active approved plan.",
-                            is_claude=is_claude,
-                        )
-                    has_dry_run = "--dry-run" in tokens or bool(db_dry_run)
-                    has_metrics = _extract_flag_value(tokens, "--metrics-file") is not None
-                    if not has_dry_run and not has_metrics:
-                        return _emit(
-                            "deny",
-                            "QualityBoard hook blocked live run-cycle without --metrics-file or --dry-run.",
-                            is_claude=is_claude,
-                        )
+    db_path = workspace / ".qualityboard" / "qualityboard.db"
+    try:
+        with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)) as conn:
+            row = conn.execute(
+                """
+                SELECT o.dry_run, o.read_only
+                FROM objectives AS o JOIN action_plans AS p
+                  ON p.objective_id = o.id AND p.version = o.active_plan_version
+                WHERE o.id = ? AND o.status = 'APPROVED' AND p.status = 'APPROVED'
+                  AND EXISTS (SELECT 1 FROM approval_records AS a
+                              WHERE a.plan_id = p.id AND a.objective_id = o.id
+                                AND a.plan_version = p.version AND a.decision = 'APPROVE'
+                                AND a.approval_channel = ?)
+                """,
+                (opts.objective_id, VERIFIED_OWNER_CHANNEL),
+            ).fetchone()
+    except sqlite3.Error:
+        return "deny", "QualityBoard approval state could not be read."
+    if row is None or row[1]:
+        return "deny", "The objective has no executable, credential-verified plan."
+    dry_run = bool(row[0]) if opts.dry_run is None else opts.dry_run
+    if not dry_run and not opts.metrics_file:
+        return "deny", "Live QualityBoard execution requires a metrics file."
+    return "allow", "Approved QualityBoard cycle with an explicit execution mode."
 
-    return _emit("allow", "QualityBoard guard check passed.", is_claude=is_claude)
+
+def _protected_tool_target(args: dict[str, Any], cwd: Path) -> bool:
+    path_keys = {"path", "file_path", "filepath", "targetfile", "target_file", "filename",
+                 "destination", "old_path", "new_path"}
+    for key, value in args.items():
+        if not isinstance(value, str):
+            continue
+        if key.lower() in path_keys and is_protected_workspace_path(cwd / value):
+            return True
+        if key.lower() in {"patch", "input", "patch_text"}:
+            for path in re.findall(r"^\*\*\* (?:Add File:|Update File:|Delete File:|Move to:) (.+)$", value, re.MULTILINE):
+                if is_protected_workspace_path(cwd / path.strip()):
+                    return True
+    return False
+
+
+def evaluate_hook_event(payload: dict[str, Any]) -> dict[str, Any]:
+    """Evaluate Antigravity or Claude Code PreToolUse events."""
+    is_claude = "tool_name" in payload or "tool_input" in payload
+    call = payload if is_claude else payload.get("toolCall")
+    call = call if isinstance(call, dict) else {}
+    args = call.get("tool_input" if is_claude else "args")
+    tool = str(call.get("tool_name" if is_claude else "name", "")).lower()
+    if not tool or not isinstance(args, dict):
+        return _emit("deny", "Malformed QualityBoard tool event.", is_claude=is_claude)
+
+    cwd = Path(str(args.get("Cwd") or args.get("workdir") or payload.get("cwd") or ".")).resolve()
+    try:
+        if tool in SHELL_TOOLS:
+            decision, reason = _evaluate_shell(args, cwd)
+        elif _protected_tool_target(args, cwd):
+            decision, reason = "deny", "Direct tool access to protected QualityBoard files is blocked."
+        elif tool in READ_TOOLS:
+            decision, reason = "allow", "Read-only tool invocation."
+        else:
+            decision, reason = "ask", "The host must obtain operator authorization for this tool."
+    except (OSError, RuntimeError, ValueError):
+        decision, reason = "deny", "The tool target could not be resolved safely."
+    return _emit(decision, reason, is_claude=is_claude)
 
 
 def main() -> int:
-    raw = sys.stdin.read()
-    if not raw.strip():
-        print(json.dumps({"decision": "allow", "reason": "Empty hook payload"}))
-        return 0
     try:
-        payload = json.loads(raw)
-    except json.JSONDecodeError as exc:
-        print(json.dumps({"decision": "deny", "reason": f"Malformed PreToolUse JSON payload: {exc}"}))
-        return 0
-    result = evaluate_hook_event(payload)
-    print(json.dumps(result))
+        payload = json.load(sys.stdin)
+        if not isinstance(payload, dict):
+            raise ValueError("Expected an event object.")
+    except ValueError:
+        print(json.dumps({"decision": "deny", "reason": "Malformed QualityBoard tool event."}))
+        return 2
+    print(json.dumps(evaluate_hook_event(payload)))
     return 0
 
 

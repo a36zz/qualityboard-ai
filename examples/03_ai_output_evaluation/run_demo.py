@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
 import shutil
 import sys
@@ -20,7 +21,7 @@ from scripts.reports import generate_report  # noqa: E402
 from scripts.security import sha256_file  # noqa: E402
 
 
-def run_demo(workspace_dir: Path | None = None) -> dict[str, Any]:
+def run_demo(workspace_dir: Path | None = None, *, owner_secret: str | None = None) -> dict[str, Any]:
     """Execute AI Output Evaluation demo including v1 Owner REJECT -> board revision -> v2 APPROVE."""
     ws = workspace_dir or (DEMO_DIR / ".demo_output")
     if ws.exists() and ws.name == ".demo_output":
@@ -80,7 +81,7 @@ def run_demo(workspace_dir: Path | None = None) -> dict[str, Any]:
     rej = engine.record_owner_decision(
         objective_id=obj_id,
         decision_input="REJECT",
-        owner_name="Ahmed Alansari",
+        owner_name="Demo Owner",
         rationale="Add explicit JSON Schema Compliance and Safe Refusal KPIs and cap max_iterations at 2.",
         amendments_requested=["Add JSON Schema Compliance KPI", "Add Safe Refusal KPI", "Set max_iterations=2"],
     )
@@ -118,10 +119,19 @@ def run_demo(workspace_dir: Path | None = None) -> dict[str, Any]:
         budget_limit_usd=4.0,
     )
 
+    if owner_secret is None:
+        if not sys.stdin.isatty():
+            raise RuntimeError("Run the demo from a trusted Owner terminal.")
+        request = generate_report(engine, obj_id, "owner-approval-request")
+        print(request["content"], file=sys.stderr)
+        if input("Type APPROVE to authorize this synthetic demonstration: ").strip() != "APPROVE":
+            raise RuntimeError("The demonstration requires an explicit Owner decision.")
+        owner_secret = getpass.getpass("Owner credential: ")
     engine.record_owner_decision(
         objective_id=obj_id,
         decision_input="APPROVE",
-        owner_name="Ahmed Alansari",
+        owner_secret=owner_secret,
+        owner_name="Demo Owner",
         rationale="Approved revised Plan v2 with complete KPI suite and 2-iteration cap.",
     )
 

@@ -8,10 +8,9 @@ repository source literals purely ASCII via Unicode codepoint escapes.
 from __future__ import annotations
 
 import re
-import unicodedata
 from dataclasses import dataclass
 
-from .security import ARABIC_SCRIPT_PATTERN, redact_sensitive_text
+from .security import ARABIC_SCRIPT_PATTERN, normalize_visible_unicode, redact_sensitive_text
 
 # Arabic-Indic (U+0660..U+0669) and Extended Arabic-Indic (U+06F0..U+06F9) digits.
 _DIGIT_TRANSLATION = str.maketrans(
@@ -41,11 +40,19 @@ _DIGIT_TRANSLATION = str.maketrans(
         "\u061f": "?",
         "\u066b": ".",
         "\u066c": ",",
+        "\u066a": "%",
+        "\u06a9": "\u0643",
+        "\u06cc": "\u064a",
+        "\u2212": "-",
+        "\u2264": "<=",
+        "\u2265": ">=",
+        "\u2260": "!=",
+
         "\u0640": "",  # tatweel
     }
 )
 
-_DIACRITICS_RE = re.compile(r"[\u064b-\u065f\u0670]")
+_DIACRITICS_RE = re.compile(r"[\u0610-\u061a\u064b-\u065f\u0670\u06d6-\u06ed]")
 
 # Gulf Arabic / informal markers encoded as ASCII Unicode escapes.
 _GULF_MARKERS: tuple[str, ...] = (
@@ -407,7 +414,7 @@ class NormalizedIntake:
 
 def normalize_arabic_text(text: str) -> str:
     """Normalize Arabic variants, Arabic-Indic numerals, and punctuation for matching."""
-    nfkc = unicodedata.normalize("NFKC", text)
+    nfkc = normalize_visible_unicode(text)
     translated = nfkc.translate(_DIGIT_TRANSLATION)
     without_diacritics = _DIACRITICS_RE.sub("", translated)
     normalized = (
@@ -593,7 +600,9 @@ def parse_governance_command(text: str) -> GovernanceCommandResult:
 
     for command, token_group in checks:
         matched = _match_token_group(norm, token_group)
-        if matched is not None:
+        if matched is not None and (
+            command != "RESUME" or norm.rstrip(".!").strip() == matched
+        ):
             return GovernanceCommandResult(
                 command=command,
                 language_profile=profile,
@@ -602,7 +611,10 @@ def parse_governance_command(text: str) -> GovernanceCommandResult:
                 requires_clarification=False,
             )
 
-    if approve_hit is not None:
+    explicit_approval = norm.rstrip(".!").strip() in {
+        normalize_arabic_text(token) for token in _APPROVE_TOKENS
+    }
+    if approve_hit is not None and explicit_approval:
         return GovernanceCommandResult(
             command="APPROVE",
             language_profile=profile,

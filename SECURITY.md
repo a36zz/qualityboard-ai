@@ -33,7 +33,7 @@ Please include in a private advisory:
 
 QualityBoard AI enforces defense-in-depth safeguards across both agent instructions and deterministic Python scripts:
 
-- **Mandatory Owner Approval Gates:** Execution is blocked unless an explicit, version-matched `APPROVED` record exists in persistent storage. Silence, timeouts, or rejected/amended plans never permit execution.
+- **Mandatory Owner Approval Gates:** Execution is blocked unless a credential-verified Owner decision matches the active plan ID and version. Silence, timeouts, or rejected/amended plans never permit execution.
 - **Default Non-Destructive Mode:** Supports `--read-only` assessment and `--dry-run` simulation modes without mutating external files or systems.
 - **Least-Privilege Execution:** Prohibits external network requests, irreversible filesystem actions, commercial transactions, repository visibility changes, or unapproved publishing.
 - **Path Confinement and Sanitization:** Canonicalizes paths with `Path.resolve()`, blocks path traversal (`..`), prevents symlink escapes outside authorized workspaces, and validates report/project identifiers.

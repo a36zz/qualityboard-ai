@@ -19,7 +19,7 @@ True automated recurrence requires:
 
 1. An approved Action Plan (`status = APPROVED`) with `--metrics-file` telemetry generation configured for live cycles (`--live --metrics-file <path>`).
 2. Explicit human Owner registration of a supported OS scheduler or orchestrator using the non-destructive `schedule-guide` generator.
-3. Optional runtime drift enforcement (`--enforce-frequency` and `--enforce-custom-hours`), which blocks `run-cycle` if invoked with a mismatched cadence unless a revised plan is approved.
+3. Runtime drift enforcement in generated commands (`--enforce-frequency` and `--enforce-custom-hours`), which blocks `run-cycle` if invoked with a mismatched cadence unless a revised plan is approved.
 
 ---
 
@@ -40,10 +40,10 @@ python3 skills/qualityboard-ai/scripts/qualityboard_cli.py schedule-guide \
   --metrics-file metrics/latest.json
 ```
 
-How `scheduler.py` handles custom intervals cleanly:
+### Scheduler behavior
 
-- **Exact Hour Divisors (`1..23h` dividing 24, e.g. `6h`, `12h`):** Emits `0 */N * * *` cron, Windows `/SC HOURLY /MO N`, and systemd `OnUnitActiveSec=Nh`.
-- **Exact Multi-Day Multiples (`24h`, `48h`, `72h`, ...):** Emits `0 8 */D * *` cron (where `D = hours // 24`), Windows `/SC DAILY /MO D`, and systemd `OnUnitActiveSec=Nh` — **never** clamping `48h` down to `*/23`.
-- **Non-Standard Multi-Hour Intervals (e.g. `36h`):** Clearly reports that POSIX cron lacks fixed multi-hour intervals across day rollovers without helper scripts, while providing exact Windows `/SC HOURLY /MO N` and `systemd` `OnUnitActiveSec=Nh` timer configurations.
+- **Windows Task Scheduler** uses PowerShell to register task XML with a UTC start boundary and an elapsed-time repetition interval. Arguments place `--workspace` before `run-cycle` and include cadence and telemetry paths. Use the intended task account with `python.exe` on its PATH. Intervals beyond the 31-day Windows repetition limit use the generated systemd timer.
+- **POSIX cron** is available for daily, weekly, and hour divisors of 24. Configure cron to schedule in UTC for elapsed-time behavior across daylight-saving changes. Use an interval timer for 36h, 48h, 72h, and other intervals that calendar cron cannot express. Day-of-month steps reset each month.
+- **Systemd** uses `OnUnitActiveSec=Nh` across date boundaries while the host is up. Save the service and timer snippets as separate files. A reboot starts a fresh schedule. Host downtime, timer accuracy, and a running service can affect actual starts.
 
-Every generated command pins `--enforce-frequency` and `--enforce-custom-hours` so accidental schedule edits cannot silently alter the Owner-approved recurrence.
+Generated commands pin `--enforce-frequency` and `--enforce-custom-hours`. Supplying a metrics file selects live mode. Otherwise the command selects dry-run mode, which still requires Owner approval. Supply fresh telemetry for each live run.

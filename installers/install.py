@@ -173,27 +173,32 @@ def _merge_hook_entry(hook_file: Path, *, matcher: str, command: str) -> dict[st
 
     hooks_root = existing.setdefault("hooks", {})
     pre_tool_list = hooks_root.setdefault("PreToolUse", [])
-    already_present = any(
-        isinstance(entry, dict)
-        and any(
-            isinstance(h, dict) and "pretool_guard.py" in str(h.get("command", ""))
-            for h in (entry.get("hooks") or [])
-        )
+    already_present = False
+    retained_entries = []
+    for entry in pre_tool_list:
+        if isinstance(entry, dict):
+            hooks = entry.get("hooks") or []
+            guard_hooks = [
+                hook for hook in hooks
+                if isinstance(hook, dict) and "pretool_guard.py" in str(hook.get("command", ""))
+            ]
+            if guard_hooks:
+                already_present = True
+                if entry.get("matcher") != matcher or len(hooks) != len(guard_hooks):
+                    entry["hooks"] = [hook for hook in hooks if hook not in guard_hooks]
+                    if not entry["hooks"]:
+                        continue
+        retained_entries.append(entry)
+    pre_tool_list[:] = retained_entries
+    if not any(
+        isinstance(entry, dict) and entry.get("matcher") == matcher
+        and any(isinstance(hook, dict) and hook.get("command") == command for hook in entry.get("hooks", []))
         for entry in pre_tool_list
-    )
-    if not already_present:
-        pre_tool_list.append(
-            {
-                "matcher": matcher,
-                "hooks": [
-                    {
-                        "type": "command",
-                        "command": command,
-                        "timeout": 5,
-                    }
-                ],
-            }
-        )
+    ):
+        pre_tool_list.append({
+            "matcher": matcher,
+            "hooks": [{"type": "command", "command": command, "timeout": 5}],
+        })
     hook_file.parent.mkdir(parents=True, exist_ok=True)
     hook_file.write_text(json.dumps(existing, indent=2) + "\n", encoding="utf-8")
     return {
@@ -212,20 +217,20 @@ def _deploy_hooks_for_target(target_item: dict[str, str]) -> dict[str, Any]:
         hook_file = base_root / ".agents" / "hooks.json"
         return _merge_hook_entry(
             hook_file,
-            matcher="run_command",
+            matcher=".*",
             command=f"python3 {guard_script}",
         )
     if hook_sys == "claude":
         hook_file = base_root / ".claude" / "settings.json"
         return _merge_hook_entry(
             hook_file,
-            matcher="Bash",
+            matcher=".*",
             command=f"python3 {guard_script}",
         )
     return {
         "hook_file": None,
         "installed": False,
-        "reason": "OpenAI Codex does not support workspace hooks.json PreToolUse guards; use QUALITYBOARD_OWNER_SECRET instead.",
+        "reason": "OpenAI Codex does not support the configured PreToolUse guards. Use the host Owner policy and OS isolation.",
     }
 
 

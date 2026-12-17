@@ -60,4 +60,4 @@ python3 installers/install.py --platform all --scope project --target /path/to/w
 ## 4. Platform Hook Deployment Notes
 
 - **Google Antigravity & Anthropic Claude Code:** Passing `--install-hooks` safely merges a `PreToolUse` rule calling `scripts/pretool_guard.py` into `.agents/hooks.json` or `.claude/settings.json` without overwriting existing hooks.
-- **OpenAI Codex:** Uses `.agents/skills/qualityboard-ai/` (including `agents/openai.yaml`), and currently does not implement `hooks.json`; configure `QUALITYBOARD_OWNER_SECRET` for secret-verified Owner sign-off.
+- **OpenAI Codex:** The installer configures discovery. The host enforces sandbox and tool policy. See [Security Architecture](security.md) for Owner verification and isolation.

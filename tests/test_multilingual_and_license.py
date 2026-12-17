@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from conftest import REPO_ROOT
+from conftest import TEST_OWNER_SECRET, REPO_ROOT
 from scripts.governance import QualityBoardEngine
 from scripts.multilingual import (
     detect_language_profile,
@@ -127,6 +127,7 @@ def test_multilingual_input_msa_gulf_mixed_and_informal_via_unicode_escapes(tmp_
         objective_id="ml-gulf-01",
         decision_input="\u062a\u0645\u0627\u0645 \u0639\u062a\u0645\u062f\u0648\u0627",
         owner_name="Ahmed Alansari",
+        owner_secret=TEST_OWNER_SECRET,
         rationale="Approved via Gulf Arabic confirmation.",
     )
     assert dec["decision"] == "APPROVE"
@@ -227,6 +228,7 @@ def test_ambiguous_hedged_phrases_require_clarification_and_multifield_normaliza
         objective_id="ml-allfields-01",
         decision_input="\u062a\u0648\u0643\u0644\u0646\u0627 \u0639\u0644\u0649 \u0627\u0644\u0644\u0647",
         owner_name="Ahmed Alansari",
+        owner_secret=TEST_OWNER_SECRET,
         rationale="\u0645\u0648\u0627\u0641\u0642 \u0644\u0644\u062a\u0646\u0641\u064a\u0630",
         amendments_requested=["\u0635\u0641\u0631 \u0627\u062e\u0637\u0627\u0621"],
     )

@@ -9,10 +9,14 @@ import re
 import secrets
 import sys
 import time
+from copy import deepcopy
+from decimal import Decimal, InvalidOperation
+from operator import eq, ge, gt, le, lt, ne
 from pathlib import Path
 from typing import Any, Callable
 
 from .multilingual import (
+    normalize_arabic_text,
     normalize_intake_payload,
     normalize_text_to_english,
     parse_governance_command,
@@ -41,6 +45,15 @@ VALID_PRIORITIES: tuple[str, ...] = ("low", "medium", "high", "critical")
 VALID_FREQUENCIES: tuple[str, ...] = ("single", "manual", "daily", "weekly", "custom")
 
 OWNER_SECRET_ENV_VAR = "QUALITYBOARD_OWNER_SECRET"
+# The authorization policy belongs to the host administrator. Paths and
+# environment variables supplied by the caller cannot select another policy.
+OWNER_POLICY_PATH = Path("/etc/qualityboard/owner.sha256")
+if os.name == "nt":
+    import ctypes
+
+    windows_dir = ctypes.create_unicode_buffer(32768)
+    ctypes.windll.kernel32.GetSystemWindowsDirectoryW(windows_dir, len(windows_dir))
+    OWNER_POLICY_PATH = Path(windows_dir.value).parent / "ProgramData" / "QualityBoard" / "owner.sha256"
 OWNER_TTY_ENV_VAR = "QUALITYBOARD_REQUIRE_HUMAN_TTY"
 REQUIRE_CHALLENGE_ENV_VAR = "QUALITYBOARD_REQUIRE_CHALLENGE"
 
@@ -69,18 +82,9 @@ AI_IMPERSONATION_ACTORS: frozenset[str] = frozenset(
     }
 )
 
-BLOCKED_APPROVAL_CHANNELS: frozenset[str] = frozenset(
-    {
-        "ai",
-        "ai_agent",
-        "agent",
-        "autonomous",
-        "subagent",
-        "simulated_panel",
-        "self_approved",
-        "llm",
-    }
-)
+OWNER_CHANNELS = {"owner_interactive", "owner_tty_interactive"}
+VERIFIED_OWNER_CHANNEL = "owner_credential_verified"
+KPI_COMPARISONS = {"==": eq, "!=": ne, ">=": ge, "<=": le, ">": gt, "<": lt}
 
 UNFINISHED_CYCLE_STATUSES: frozenset[str] = frozenset(
     {
@@ -150,6 +154,44 @@ def _default_interval_for_frequency(frequency: str, custom_hours: int | None = N
     if frequency == "weekly":
         return 168
     return 24
+
+
+def _kpi_value(value: Any, unit: str) -> Decimal | bool:
+    text = normalize_arabic_text(str(value))
+    if unit == "%":
+        text = text.removesuffix("%").strip()
+    if text in {"true", "false"}:
+        return text == "true"
+    try:
+        number = Decimal(text)
+    except InvalidOperation as exc:
+        raise InputValidationError("KPI values must be finite numbers or booleans.") from exc
+    if not number.is_finite():
+        raise InputValidationError("KPI values must be finite numbers or booleans.")
+    return number
+
+
+def _kpi_operator(kpi: dict[str, Any], criteria: list[str]) -> str:
+    # Older plans encode explicit inequalities in their named acceptance criteria.
+    matches = set()
+    for criterion in criteria:
+        match = re.fullmatch(
+            rf"{re.escape(normalize_arabic_text(kpi['name']))}\s*(==|!=|>=|<=|>|<)\s*(.+)",
+            normalize_arabic_text(criterion),
+        )
+        if match:
+            op, target = match.groups()
+            approved = _kpi_value(kpi["target"], kpi["unit"])
+            criterion_target = _kpi_value(target, kpi["unit"])
+            if type(approved) is not type(criterion_target) or approved != criterion_target:
+                raise InputValidationError("Named acceptance criterion disagrees with its KPI target.")
+            matches.add(op)
+    operator = kpi.get("operator") or next(iter(matches), "==")
+    if operator not in KPI_COMPARISONS or matches - {operator}:
+        raise InputValidationError("KPI comparison operator is invalid or conflicts with acceptance criteria.")
+    if isinstance(_kpi_value(kpi["target"], kpi["unit"]), bool) and operator not in {"==", "!="}:
+        raise InputValidationError("Boolean KPIs support equality and inequality only.")
+    return operator
 
 
 class QualityBoardEngine:
@@ -577,7 +619,7 @@ class QualityBoardEngine:
             "network" in c.lower() or "offline" in c.lower() or "local" in c.lower()
             for c in constraints_list
         )
-        owner_secret_configured = bool(os.environ.get(OWNER_SECRET_ENV_VAR, "").strip())
+        owner_secret_configured = OWNER_POLICY_PATH.is_file()
 
         rejection_context = (
             f"Revision cycle v{cycle_version} addresses prior Owner {latest_rejection['decision']} "
@@ -787,10 +829,9 @@ class QualityBoardEngine:
         cro_findings = [
             f"Security posture review for '{obj['title']}': read_only={obj['read_only']}, "
             f"dry_run={obj['dry_run']}, existing_risks={len(existing_risks)}.",
-            f"Owner secret authentication ({OWNER_SECRET_ENV_VAR}): "
-            f"{'CONFIGURED' if owner_secret_configured else 'NOT_SET (relies on host PreToolUse hooks & channel checks)'}.",
-            f"Host-level enforcement caveat: same-UID local shell processes outside hooks cannot be "
-            "cryptographically isolated without OS user separation or QUALITYBOARD_OWNER_SECRET.",
+            "Host-managed Owner credential policy: "
+            f"{'CONFIGURED' if owner_secret_configured else 'NOT_SET (approval disabled)'}.",
+            "Host isolation is required to prevent direct mutation by local shell processes.",
         ]
         cro_challenges: list[str] = []
         cro_objection = False
@@ -806,12 +847,11 @@ class QualityBoardEngine:
             )
         if not owner_secret_configured and not obj["read_only"] and not obj["dry_run"]:
             cro_challenges.append(
-                f"Live execution requested without {OWNER_SECRET_ENV_VAR}; install PreToolUse hooks "
-                "or set an Owner HMAC secret to prevent AI self-approval bypass."
+                "Provision the host Owner policy before approving live execution."
             )
             cro_objection = True
             cro_objection_detail = (
-                f"Stronger Owner gate control advised ({OWNER_SECRET_ENV_VAR} or PreToolUse hook)."
+                "Provision the host Owner policy before requesting approval."
             )
         if existing_risks and any(r["risk_code"] == "RSK-SEC-INJ-01" for r in existing_risks):
             cro_challenges.append(
@@ -849,7 +889,7 @@ class QualityBoardEngine:
                 "Whether downstream host runtime deploys optional PreToolUse hooks or relies on CLI checks alone."
             ],
             "alternatives": [
-                "Run initial iteration in read_only or dry_run mode, or configure QUALITYBOARD_OWNER_SECRET."
+                "Provision the host Owner policy before requesting approval for any cycle."
             ],
             "measurable_outcomes": [
                 "Zero raw credential leaks across persisted DB and Markdown reports",
@@ -1152,15 +1192,24 @@ class QualityBoardEngine:
             )
             risks = self.store.get_risks(objective_id)
 
+        norm_criteria = self._normalize_list_en(acceptance_criteria, "Acceptance criterion")
         norm_kpis = []
+        names = set()
         for item in kpis:
-            norm_kpis.append(
-                {
-                    "name": self._normalize_text_en(str(item["name"]), "KPI metric"),
-                    "target": str(item["target"]).strip(),
-                    "unit": str(item.get("unit", "score")).strip(),
-                }
-            )
+            kpi = {
+                "name": self._normalize_text_en(str(item["name"]), "KPI metric"),
+                "target": normalize_arabic_text(str(item["target"])),
+                "unit": self._normalize_text_en(str(item.get("unit", "score")), "KPI unit"),
+                "operator": item.get("operator"),
+            }
+            name = kpi["name"].casefold()
+            if not name or name in names:
+                raise InputValidationError("Approved KPI names must be nonempty and unique.")
+            names.add(name)
+            kpi["operator"] = _kpi_operator(kpi, norm_criteria)
+            norm_kpis.append(kpi)
+        if not norm_kpis:
+            raise InputValidationError("An action plan requires at least one KPI.")
 
         approval_challenge = secrets.token_urlsafe(12)
         plan = {
@@ -1173,9 +1222,7 @@ class QualityBoardEngine:
             "responsibilities": meeting["assigned_responsibilities"],
             "kpis": norm_kpis,
             "quality_standards": self._normalize_list_en(quality_standards, "Quality standard"),
-            "acceptance_criteria": self._normalize_list_en(
-                acceptance_criteria, "Acceptance criterion"
-            ),
+            "acceptance_criteria": norm_criteria,
             "risk_register_summary": [
                 {"risk_code": r["risk_code"], "title": r["title"], "severity": r["severity_score"]}
                 for r in risks
@@ -1233,9 +1280,9 @@ class QualityBoardEngine:
 
     @staticmethod
     def _validate_human_actor_and_channel(owner_name: str, approval_channel: str) -> tuple[str, str]:
-        clean_owner = redact_sensitive_text(owner_name.strip()) or "Owner"
-        clean_channel = approval_channel.strip().lower() or "owner_interactive"
-        owner_upper = clean_owner.upper()
+        clean_owner = normalize_text_to_english(owner_name, fallback_label="Owner") or "Owner"
+        clean_channel = normalize_arabic_text(approval_channel)
+        owner_upper = re.sub(r"[\W_]+", "_", normalize_arabic_text(owner_name).upper()).strip("_")
         if (
             owner_upper in AI_IMPERSONATION_ACTORS
             or owner_upper.startswith(("AI_", "AGENT_", "SUBAGENT", "BOARD_", "EXECUTIVE_"))
@@ -1244,7 +1291,7 @@ class QualityBoardEngine:
                 f"Autonomous AI self-approval blocked: actor '{clean_owner}' represents an AI role, "
                 "not the human Owner."
             )
-        if clean_channel in BLOCKED_APPROVAL_CHANNELS:
+        if clean_channel not in OWNER_CHANNELS:
             raise GovernanceAuthorizationError(
                 f"Autonomous approval channel '{clean_channel}' is prohibited; explicit human Owner "
                 "confirmation is required."
@@ -1315,41 +1362,40 @@ class QualityBoardEngine:
             )
 
         cmd = parsed.command
-        if cmd == "APPROVE":
+        if cmd == "APPROVE" and (
+            obj["status"] not in {"AWAITING_OWNER_APPROVAL", "APPROVED"}
+            or plan["status"] not in {"AWAITING_OWNER_APPROVAL", "APPROVED"}
+        ):
+            raise GovernanceAuthorizationError("Only an objective awaiting approval or reauthentication can be approved.")
+        if cmd in {"APPROVE", "RESUME"}:
+            if cmd == "RESUME":
+                if obj["status"] != "PAUSED" or obj["active_plan_version"] != plan["version"]:
+                    raise GovernanceWorkflowError("Only a paused objective with the current approved plan can resume.")
+                self._require_approved_plan(objective_id, plan)
+            try:
+                pinned_digest = OWNER_POLICY_PATH.read_text(encoding="ascii").strip()
+            except (OSError, UnicodeError) as exc:
+                raise GovernanceAuthorizationError("A host-managed Owner credential policy is required.") from exc
+            if not re.fullmatch(r"[a-fA-F0-9]{64}", pinned_digest):
+                raise GovernanceAuthorizationError("The host-managed Owner credential policy is invalid.")
+            provided = (owner_secret or "").strip()
             configured_secret = os.environ.get(OWNER_SECRET_ENV_VAR, "").strip()
-            if configured_secret:
-                provided = (owner_secret or "").strip()
-                expected_msg = f"{objective_id}:{plan['version']}:APPROVE"
-                valid_raw = bool(provided) and hmac.compare_digest(provided, configured_secret)
-                valid_hmac = bool(provided) and verify_hmac_tag(
-                    configured_secret, expected_msg, provided
-                )
-                if not (valid_raw or valid_hmac):
-                    self.store.append_audit_event(
-                        objective_id=objective_id,
-                        event_type="OWNER_APPROVAL_AUTH_FAILED",
-                        actor=clean_owner,
-                        detail={"plan_version": plan["version"], "channel": clean_channel},
-                    )
-                    raise GovernanceAuthorizationError(
-                        f"Owner secret verification failed or missing while {OWNER_SECRET_ENV_VAR} is enabled."
-                    )
-
-            require_challenge = os.environ.get(REQUIRE_CHALLENGE_ENV_VAR, "").strip() == "1"
-            if approval_challenge is not None or require_challenge:
-                chall_hash = plan.get("approval_challenge_hash", "")
-                if not approval_challenge or sha256_text(approval_challenge.strip()) != chall_hash:
-                    raise GovernanceAuthorizationError(
-                        "Invalid or missing plan approval_challenge token."
-                    )
-
-            tty_enforced = require_human_tty or (
-                os.environ.get(OWNER_TTY_ENV_VAR, "").strip() == "1"
+            chall_hash = plan.get("approval_challenge_hash", "")
+            expected_msg = f"{objective_id}:{plan['version']}:{cmd}:{chall_hash}"
+            valid_raw = provided and hmac.compare_digest(sha256_text(provided), pinned_digest.lower())
+            valid_hmac = (
+                configured_secret and re.fullmatch(r"[a-fA-F0-9]{64}", provided)
+                and hmac.compare_digest(sha256_text(configured_secret), pinned_digest.lower())
+                and verify_hmac_tag(configured_secret, expected_msg, provided)
             )
-            if tty_enforced and not sys.stdin.isatty():
-                raise GovernanceAuthorizationError(
-                    f"Interactive human TTY session is required while {OWNER_TTY_ENV_VAR} or require_human_tty is enabled."
-                )
+            if not (valid_raw or valid_hmac):
+                raise GovernanceAuthorizationError("Owner secret verification failed.")
+            if approval_challenge is not None or os.environ.get(REQUIRE_CHALLENGE_ENV_VAR) == "1":
+                if not approval_challenge or sha256_text(approval_challenge.strip()) != chall_hash:
+                    raise GovernanceAuthorizationError("Invalid or missing plan approval challenge.")
+            if (require_human_tty or os.environ.get(OWNER_TTY_ENV_VAR) == "1") and not sys.stdin.isatty():
+                raise GovernanceAuthorizationError("An interactive Owner terminal is required.")
+            clean_channel = VERIFIED_OWNER_CHANNEL
 
         clean_rationale = self._normalize_text_en(
             rationale,
@@ -1396,13 +1442,16 @@ class QualityBoardEngine:
         else:
             raise GovernanceAuthorizationError(f"Unsupported governance command '{cmd}'.")
 
-        self.store.update_objective_status(
+        recorded = self.store.update_objective_status(
             objective_id,
             new_obj_status,
             active_plan_version=plan["version"],
             actor=clean_owner,
+            expected_state=(obj["status"], obj["active_plan_version"]),
             reason=f"Owner decision {cmd} on Action Plan v{plan['version']}",
         )
+        if not recorded:
+            raise GovernanceAuthorizationError("Objective state changed while recording the Owner decision.")
         return {
             "approval_id": approval_id,
             "decision": cmd,
@@ -1428,24 +1477,24 @@ class QualityBoardEngine:
         )
         return {"objective_id": objective_id, "status": "PAUSED", "reason": safe_reason}
 
-    def resume_execution(self, objective_id: str, *, reason: str = "Resumed by Owner") -> dict[str, Any]:
+    def _require_approved_plan(self, objective_id: str, plan: dict[str, Any]) -> None:
+        if plan["status"] != "APPROVED" or not any(
+            row["plan_id"] == plan["id"] and row["plan_version"] == plan["version"]
+            and row["decision"] == "APPROVE" and row["approval_channel"] == VERIFIED_OWNER_CHANNEL
+            for row in self.store.get_approvals(objective_id)
+        ):
+            raise GovernanceAuthorizationError("The active plan requires a credential-verified Owner approval.")
+
+    def resume_execution(
+        self, objective_id: str, *, reason: str = "Resumed by Owner", owner_secret: str | None = None
+    ) -> dict[str, Any]:
         obj = self.store.get_objective(objective_id)
-        if obj is None:
-            raise GovernanceWorkflowError(f"Objective '{objective_id}' not found.")
-        if obj["status"] != "PAUSED":
-            raise GovernanceWorkflowError(
-                f"Cannot resume objective in '{obj['status']}' state; must be PAUSED."
-            )
-        plan = self.store.get_plan_by_version(objective_id, obj["active_plan_version"])
-        if plan is None or plan["status"] != "APPROVED":
-            raise GovernanceAuthorizationError(
-                "Cannot resume without an APPROVED active Action Plan."
-            )
-        safe_reason = self._normalize_text_en(reason, "Resumed by Owner")
-        self.store.update_objective_status(
-            objective_id, "APPROVED", actor="OWNER_CONTROL", reason=safe_reason
+        if obj is None or obj["status"] != "PAUSED":
+            raise GovernanceWorkflowError("Resume requires a paused objective.")
+        self.record_owner_decision(
+            objective_id=objective_id, decision_input="RESUME", rationale=reason, owner_secret=owner_secret,
         )
-        return {"objective_id": objective_id, "status": "APPROVED", "reason": safe_reason}
+        return {"objective_id": objective_id, "status": "APPROVED"}
 
     def stop_execution(self, objective_id: str, *, reason: str = "Stopped by Owner") -> dict[str, Any]:
         obj = self.store.get_objective(objective_id)
@@ -1480,7 +1529,11 @@ class QualityBoardEngine:
         self, metrics_file: str | Path, iteration: int, obj: dict[str, Any], plan: dict[str, Any]
     ) -> dict[str, Any]:
         metrics_path = resolve_safe_path(self.workspace_root, metrics_file, allow_missing=False)
-        raw_text = metrics_path.read_text(encoding="utf-8")
+        raw_bytes = metrics_path.read_bytes()
+        try:
+            raw_text = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise InputValidationError("Metrics file must contain UTF-8 JSON.") from exc
         self._scan_text_fields({"metrics_file": raw_text})
         try:
             payload = json.loads(raw_text)
@@ -1495,8 +1548,10 @@ class QualityBoardEngine:
             raise InputValidationError("metrics_file 'kpi_results' cannot be empty.")
 
         rel_metrics = metrics_path.relative_to(self.workspace_root).as_posix()
-        metrics_sha = sha256_file(metrics_path)
-        ev_list = list(payload.get("evidence") or [])
+        metrics_sha = sha256_text(raw_text)
+        ev_list = payload.get("evidence", [])
+        if not isinstance(ev_list, list):
+            raise InputValidationError("Metrics evidence must be a list of artifact records.")
         ev_list.insert(
             0,
             {
@@ -1507,7 +1562,6 @@ class QualityBoardEngine:
                 ),
                 "artifact_path": rel_metrics,
                 "checksum_sha256": metrics_sha,
-                "verified": True,
                 "metadata": {"objective_id": obj["id"], "plan_version": plan["version"]},
             },
         )
@@ -1520,7 +1574,6 @@ class QualityBoardEngine:
         """Verify workspace artifact SHA-256 on disk when present; never falsely mark dry-runs verified."""
         artifact_raw = str(ev.get("artifact_path", "")).strip()
         supplied_sha = str(ev.get("checksum_sha256", "")).strip()
-        claimed_verified = bool(ev.get("verified", False))
         desc = self._normalize_text_en(str(ev.get("description", "Execution evidence")), "Evidence")
 
         if effective_dry_run:
@@ -1533,29 +1586,17 @@ class QualityBoardEngine:
                 "metadata": {**(ev.get("metadata") or {}), "simulated": True},
             }
 
-        actual_sha = supplied_sha
+        actual_sha = "UNVERIFIED"
         verified = False
-        if artifact_raw and not artifact_raw.startswith(("simulated://", "unverified://")):
+        if artifact_raw and re.fullmatch(r"[0-9a-fA-F]{64}", supplied_sha):
             try:
                 candidate = resolve_safe_path(self.workspace_root, artifact_raw, allow_missing=False)
                 if candidate.is_file():
                     actual_sha = sha256_file(candidate)
-                    if supplied_sha and supplied_sha not in {"UNVERIFIED", "NONE", ""}:
-                        verified = hmac.compare_digest(actual_sha.lower(), supplied_sha.lower())
-                    else:
-                        verified = claimed_verified
-                else:
-                    verified = False
+                    artifact_raw = candidate.relative_to(self.workspace_root).as_posix()
+                    verified = hmac.compare_digest(actual_sha, supplied_sha.lower())
             except (SecurityViolationError, OSError):
-                # Artifact outside workspace or unreadable cannot be checksum-verified by engine
-                verified = False
-
-        # Fallback: non-file measured verifier output explicitly attested inside Python callable
-        if not artifact_raw and claimed_verified and supplied_sha and supplied_sha != "UNVERIFIED":
-            verified = True
-
-        if not actual_sha:
-            actual_sha = "UNVERIFIED"
+                pass
 
         return {
             "evidence_type": str(ev.get("evidence_type", "measured_execution")),
@@ -1565,6 +1606,39 @@ class QualityBoardEngine:
             "verified": verified,
             "metadata": dict(ev.get("metadata") or {}),
         }
+
+    def _compare_live_kpis(
+        self, plan: dict[str, Any], results: list[dict[str, Any]], evidence: dict[str, dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        approved = {kpi["name"].casefold(): kpi for kpi in plan["kpis"]}
+        measured = {}
+        for item in results:
+            name = self._normalize_text_en(str(item.get("name", "")), "KPI metric").casefold()
+            if name not in approved or name in measured:
+                raise InputValidationError("Measured KPI names must uniquely identify approved KPIs.")
+            measured[name] = item
+        scored = []
+        for name, kpi in approved.items():
+            item = measured.get(name, {})
+            comparator = _kpi_operator(kpi, plan["acceptance_criteria"])
+            target = _kpi_value(kpi["target"], kpi["unit"])
+            reference = str(item.get("evidence_ref") or "") or (next(iter(evidence)) if len(evidence) == 1 else "")
+            status = "UNVERIFIED"
+            actual = "UNMEASURED"
+            if "actual" in item:
+                try:
+                    measured_value = _kpi_value(item["actual"], kpi["unit"])
+                    actual = str(measured_value)
+                    valid_unit = "unit" not in item or normalize_arabic_text(str(item["unit"])) == normalize_arabic_text(kpi["unit"])
+                    if valid_unit and type(measured_value) is type(target) and reference in evidence:
+                        status = "PASS" if KPI_COMPARISONS[comparator](measured_value, target) else "FAIL"
+                except InputValidationError:
+                    pass
+            scored.append({
+                **kpi, "status": status, "actual": actual,
+                "evidence_ref": reference if reference in evidence else "unverified",
+            })
+        return scored
 
     # ------------------------------------------------------------------
     # Phase 06 — PDCA Continuous Quality Loop Execution
@@ -1621,6 +1695,8 @@ class QualityBoardEngine:
                 "Execution denied: active Action Plan has no APPROVED status."
             )
 
+        self._require_approved_plan(objective_id, plan)
+
         # Prevent silent recurrence drift from approved plan schedule (Correction 7)
         if enforce_frequency is not None and enforce_frequency.strip().lower() != plan["execution_frequency"]:
             raise GovernanceAuthorizationError(
@@ -1665,6 +1741,7 @@ class QualityBoardEngine:
         loaded_metrics: dict[str, Any] | None = None
         if metrics_file is not None:
             loaded_metrics = self._load_metrics_file(metrics_file, next_iteration, obj, plan)
+        metrics_artifact = loaded_metrics["evidence"][0]["artifact_path"] if loaded_metrics else None
 
         lock_file = self.locks_dir / f"{objective_id}.lock"
         run_id = f"run-v{plan['version']}-i{next_iteration}"
@@ -1674,6 +1751,12 @@ class QualityBoardEngine:
         leave_lock_for_interrupt_test = False
         cycle_id: str | None = None
         try:
+            if (
+                self.store.get_objective(objective_id) != obj
+                or self.store.get_plan_by_version(objective_id, plan["version"]) != plan
+                or self.store.get_cycles(objective_id) != prior_cycles
+            ):
+                raise GovernanceAuthorizationError("Objective state changed before execution. Retry with current state.")
             open_findings = [f for f in self.store.get_findings(objective_id) if f["status"] == "OPEN"]
             started_ts = utc_now_iso()
             plan_notes = {
@@ -1710,7 +1793,7 @@ class QualityBoardEngine:
             if loaded_metrics is not None:
                 eval_out = loaded_metrics
             elif kpi_evaluator is not None:
-                eval_out = kpi_evaluator(next_iteration, obj, plan)
+                eval_out = kpi_evaluator(next_iteration, deepcopy(obj), deepcopy(plan))
             else:
                 # Explicitly dry-run without external measurement source -> purely simulated unverified trace
                 eval_out = {
@@ -1743,6 +1826,11 @@ class QualityBoardEngine:
                     ],
                 }
 
+            current = self.store.get_objective(objective_id)
+            if current is None or current["status"] != "APPROVED" or current["active_plan_version"] != plan["version"]:
+                raise GovernanceAuthorizationError("Owner authorization changed during execution.")
+            if not isinstance(eval_out, dict):
+                raise InputValidationError("Cycle measurements must be an object.")
             do_notes = {
                 "actions_executed": self._normalize_list_en(
                     eval_out.get("actions_executed") or [f"Executed PDCA DO phase iteration {next_iteration}."],
@@ -1758,76 +1846,60 @@ class QualityBoardEngine:
                 return self._cycle_by_id(objective_id, cycle_id)
 
             # ---- CHECK PHASE ----
-            raw_evidences = list(eval_out.get("evidence") or [])
-            recorded_evidence: list[dict[str, Any]] = []
-            for ev in raw_evidences:
-                normalized_ev = self._verify_single_evidence(ev, effective_dry_run=effective_dry_run)
-                ev_id = self.store.add_evidence(
-                    {
-                        "objective_id": objective_id,
-                        "cycle_id": cycle_id,
-                        **normalized_ev,
-                    }
-                )
-                recorded_evidence.append({"id": ev_id, **normalized_ev})
+            raw_evidences = eval_out.get("evidence", [])
+            if not isinstance(raw_evidences, list) or any(not isinstance(ev, dict) for ev in raw_evidences):
+                raise InputValidationError("Evidence must be a list of artifact records.")
+            checked_evidence = [
+                self._verify_single_evidence(ev, effective_dry_run=effective_dry_run)
+                for ev in raw_evidences
+            ]
+            raw_kpis = eval_out.get("kpi_results", [])
+            if not isinstance(raw_kpis, list) or any(not isinstance(item, dict) for item in raw_kpis):
+                raise InputValidationError("KPI results must be a list of measurement records.")
+            evidence_by_path = {
+                ev["artifact_path"]: ev for ev in checked_evidence
+                if ev["verified"] and ev["artifact_path"] != metrics_artifact
+            }
+            if any(not ev["verified"] for ev in checked_evidence):
+                evidence_by_path.clear()
+            if not effective_dry_run:
+                raw_kpis = self._compare_live_kpis(plan, raw_kpis, evidence_by_path)
+
+            recorded_evidence = []
+            for ev in checked_evidence:
+                ev_id = self.store.add_evidence({"objective_id": objective_id, "cycle_id": cycle_id, **ev})
+                recorded_evidence.append({"id": ev_id, **ev})
 
             verified_evidences = [ev for ev in recorded_evidence if ev["verified"]]
-            verified_ev_ref = (
-                verified_evidences[0]["artifact_path"] if verified_evidences else "unverified"
-            )
-            verified_ev_sha = (
-                verified_evidences[0]["checksum_sha256"] if verified_evidences else "UNVERIFIED"
-            )
-
-            raw_kpis = list(eval_out.get("kpi_results") or [])
             kpi_entries: list[dict[str, Any]] = []
             passed_count = 0
             failed_kpis: list[dict[str, Any]] = []
             unverified_pass = False
-
             for item in raw_kpis:
                 kpi_name = self._normalize_text_en(str(item["name"]), "KPI metric")
-                raw_status = str(item.get("status", "UNVERIFIED")).upper()
+                effective_status = item["status"]
+                ev_ref = item.get("evidence_ref", "unverified")
                 if effective_dry_run:
-                    if raw_status == "PASS":
-                        effective_status = "SIMULATED_PASS"
-                    elif raw_status == "FAIL":
-                        effective_status = "SIMULATED_FAIL"
-                    else:
-                        effective_status = "SIMULATED_DRY_RUN"
-                    ev_ref = str(
-                        item.get("evidence_ref")
-                        or f"simulated:v{plan['version']}:i{next_iteration}"
-                    )
-                else:
-                    if raw_status not in {"PASS", "FAIL", "WARN"}:
-                        raw_status = "FAIL"
-                    # Real PASS requires verified evidence in this cycle!
-                    if raw_status == "PASS" and not verified_evidences:
-                        effective_status = "UNVERIFIED"
-                        unverified_pass = True
-                    else:
-                        effective_status = raw_status
-                    ev_ref = str(item.get("evidence_ref") or verified_ev_ref)
-
+                    effective_status = {
+                        "PASS": "SIMULATED_PASS", "FAIL": "SIMULATED_FAIL",
+                    }.get(effective_status, "SIMULATED_DRY_RUN")
+                    ev_ref = f"simulated:v{plan['version']}:i{next_iteration}"
                 if effective_status == "PASS":
                     passed_count += 1
                 elif effective_status in {"FAIL", "UNVERIFIED"}:
-                    failed_kpis.append({"name": kpi_name, "target": item["target"], "actual": item["actual"], "status": effective_status})
-
-                kpi_entries.append(
-                    {
-                        "objective_id": objective_id,
-                        "cycle_id": cycle_id,
-                        "iteration_number": next_iteration,
-                        "kpi_name": kpi_name,
-                        "target_value": str(item["target"]),
-                        "actual_value": str(item["actual"]),
-                        "unit": str(item.get("unit", "score")),
-                        "status": effective_status,
-                        "evidence_ref": ev_ref,
-                    }
-                )
+                    failed_kpis.append(item)
+                    unverified_pass |= effective_status == "UNVERIFIED"
+                kpi_entries.append({
+                    "objective_id": objective_id,
+                    "cycle_id": cycle_id,
+                    "iteration_number": next_iteration,
+                    "kpi_name": kpi_name,
+                    "target_value": str(item["target"]),
+                    "actual_value": str(item["actual"]),
+                    "unit": str(item.get("unit", "score")),
+                    "status": effective_status,
+                    "evidence_ref": ev_ref,
+                })
 
             if kpi_entries:
                 self.store.record_kpis(kpi_entries)
@@ -1858,7 +1930,7 @@ class QualityBoardEngine:
                                 ),
                                 "acceptance_criterion_ref": fk["name"],
                                 "status": "OPEN",
-                                "evidence_summary": f"Observed in cycle {next_iteration} ({verified_ev_ref})",
+                                "evidence_summary": f"Observed in cycle {next_iteration} ({fk['evidence_ref']})",
                             }
                         )
 
@@ -1870,8 +1942,8 @@ class QualityBoardEngine:
                                 objective_id=objective_id,
                                 kpi_name=entry["kpi_name"],
                                 resolved_cycle_id=cycle_id,
-                                evidence_ref=verified_ev_ref,
-                                evidence_checksum=verified_ev_sha,
+                                evidence_ref=entry["evidence_ref"],
+                                evidence_checksum=evidence_by_path[entry["evidence_ref"]]["checksum_sha256"],
                             )
                             newly_resolved_findings.extend(resolved)
 
@@ -1905,6 +1977,8 @@ class QualityBoardEngine:
                 cycle_status = "SIMULATED_DRY_RUN"
                 summary_prefix = "[SIMULATED DRY-RUN - NOT VERIFIED LIVE EXECUTION] "
                 next_obj_status = "AWAITING_OWNER_APPROVAL" if requires_renewed else "APPROVED"
+                if requires_renewed:
+                    self.store.update_plan_status(plan["id"], "SUPERSEDED_REQUIRES_RENEWED_APPROVAL")
                 if not recommendations:
                     recommendations = [
                         "Re-run with dry_run=False and real telemetry (--metrics-file or kpi_evaluator) "
@@ -2019,13 +2093,16 @@ class QualityBoardEngine:
                 },
             )
             if next_obj_status != obj["status"]:
-                self.store.update_objective_status(
+                status_updated = self.store.update_objective_status(
                     objective_id,
                     next_obj_status,
                     active_plan_version=plan["version"],
                     actor="PDCA_RUNNER",
+                    expected_state=(obj["status"], plan["version"]),
                     reason=f"Cycle {next_iteration} finished with status={cycle_status}",
                 )
+                if not status_updated:
+                    raise GovernanceAuthorizationError("Objective state changed before cycle closure.")
 
             return {
                 "objective_id": objective_id,
@@ -2035,6 +2112,10 @@ class QualityBoardEngine:
                 "evidence": recorded_evidence,
                 "resolved_findings": newly_resolved_findings,
             }
+        except Exception:
+            if cycle_id is not None:
+                self.store.update_cycle(cycle_id, {"status": "INTERRUPTED_AT_CHECK"})
+            raise
         finally:
             if not leave_lock_for_interrupt_test:
                 lock.release()
@@ -2055,8 +2136,15 @@ class QualityBoardEngine:
         if obj is None:
             raise GovernanceWorkflowError(f"Objective '{objective_id}' not found.")
 
+        cycles = self.store.get_cycles(objective_id)
+        lock_file = self.locks_dir / f"{objective_id}.lock"
+        lock = ExecutionLock(lock_file, objective_id, "recovery")
+        if lock_file.exists() and not lock.is_stale() and not any(
+            cycle["status"].startswith("INTERRUPTED_AT_") for cycle in cycles
+        ):
+            raise GovernanceWorkflowError("An active execution lock cannot be cleared by recovery.")
         recovered_ids: list[str] = []
-        for cycle in self.store.get_cycles(objective_id):
+        for cycle in cycles:
             if cycle["status"] in UNFINISHED_CYCLE_STATUSES:
                 self.store.update_cycle(
                     cycle["id"],
@@ -2076,17 +2164,7 @@ class QualityBoardEngine:
             lock_file.unlink(missing_ok=True)
             lock_cleared = True
 
-        plan = self.store.get_plan_by_version(objective_id, obj["active_plan_version"])
         restored_status = obj["status"]
-        if plan and plan["status"] == "APPROVED" and obj["status"] not in {"PAUSED", "STOPPED", "EMERGENCY_STOPPED", "CANCELLED"}:
-            restored_status = "APPROVED"
-            if restored_status != obj["status"]:
-                self.store.update_objective_status(
-                    objective_id,
-                    restored_status,
-                    actor="RECOVERY_MANAGER",
-                    reason=f"Restored after recovering cycles {recovered_ids}",
-                )
 
         self.store.append_audit_event(
             objective_id=objective_id,

@@ -11,7 +11,7 @@ Common errors raised by QualityBoard AI's fail-closed governance engine and how 
 **Resolution:**
 1. Verify all 5 pre-execution phases ran (`intake -> assess-panel/assess-role -> board-meeting -> draft-plan -> owner-decision`).
 2. Submit an unambiguous human Owner decision (`APPROVE` or supported Arabic equivalent) using a human `--owner` name (never `CEO`, `AI`, or `AGENT`).
-3. If `QUALITYBOARD_OWNER_SECRET` is configured in the environment, supply `--owner-secret` or use `--interactive`.
+3. Confirm the administrator installed the [host Owner policy](security.md). Use `owner-decision --interactive` in a trusted terminal.
 
 ---
 

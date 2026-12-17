@@ -227,9 +227,9 @@ python3 "$CLI" --workspace "$WS" draft-plan \
   --criterion "Regression Pass Rate == 100.0%" \
   --max-iterations 2 --time-limit-seconds 300 --budget-limit-usd 5.0
 
-# 4. Phase 05 — Explicit Human Owner Approval Gate (AI roles & ambiguous phrases rejected)
+# 4. Phase 05 — Owner runs this from a trusted terminal after host policy setup
 python3 "$CLI" --workspace "$WS" owner-decision \
-  --objective-id obj-01 --decision "APPROVE" --owner "Ahmed Alansari"
+  --objective-id obj-01 --owner "<Owner name>" --interactive
 
 # 5. Execute Live Measured PDCA Cycle & Generate Full Historical Report
 # (Use --dry-run for unverified walk-through; live mode requires --metrics-file inside $WS)
@@ -259,7 +259,7 @@ Multilingual intake supports English, Modern Standard Arabic, Gulf Arabic dialec
 ## Scheduling Requirements
 
 - **`SKILL.md` alone does not execute persistent background schedules.**
-- QualityBoard AI supports `single`, `manual`, `daily`, `weekly`, and `custom` recurrence (`--custom-hours`, preserving multi-day intervals like `48h` / `72h` via `0 8 */2 * *`, Windows `/SC DAILY /MO 2`, and `systemd` `OnUnitActiveSec=48h` without silent truncation).
+- QualityBoard AI supports single, manual, daily, weekly, and custom recurrence. Use Windows Task Scheduler or systemd interval timers for fixed elapsed schedules such as 48h and 72h.
 - Background tasks are **never auto-registered**. Generated triggers pin `--enforce-frequency` and `--enforce-custom-hours` to prevent silent cadence drift while enforcing Owner approval gates and atomic duplicate locks. See [docs/scheduling.md](docs/scheduling.md).
 
 ---
@@ -275,9 +275,9 @@ All workflow state is persisted locally in `<workspace>/.qualityboard/qualityboa
 
 ## Security and Governance Safeguards
 
-- **Fail-Closed Human Owner Approval Gates:** Version-matched `APPROVE` required before `DO`; AI role/agent self-approvals, silence, and ambiguous/hedged phrasing are rejected; optional `QUALITYBOARD_OWNER_SECRET` HMAC/secret and `QUALITYBOARD_REQUIRE_HUMAN_TTY=1` authentication supported.
-- **Host-Level PreToolUse Hooks:** Opt-in `scripts/pretool_guard.py` hook prevents pre-approval CLI runs, live runs lacking `--metrics-file`, AI self-approval, and raw `sqlite3` DB manipulation in Antigravity and Claude Code.
-- **Measurement & Dry-Run Integrity:** Live cycles require empirical metrics (`--metrics-file` / callable) and verified workspace SHA-256 artifact checksums; `--dry-run` records `SIMULATED_DRY_RUN` (`verified=False`) and never completes an objective or auto-closes findings.
+- **Fail-Closed Human Owner Approval Gates:** Execution and resume require an active, credential-verified plan approval. The Owner enters a credential pinned by the [host policy](docs/security.md) from a trusted terminal.
+- **Host-Level PreToolUse Hooks:** The optional guard evaluates supported tool events for unauthorized approval, execution, wrappers, direct interpreter calls, and writes to governance state.
+- **Measurement & Dry-Run Integrity:** Live cycles compare actual values to approved KPI targets and require matching SHA-256 artifacts. Dry runs remain unverified simulations.
 - **Path & Symlink Confinement:** `resolve_safe_path()` prevents directory traversal and outside symlink escapes.
 - **Hardened Prompt-Injection Defense:** NFKC/zero-width/bidi stripping, decoded Base64 payload checks, HTML-comment and role-prefix detection, plus checksummed `wrap_untrusted_data()` data sandboxing.
 - **Expanded Secret Redaction & Tamper-Evident Audit Chain:** Redacts Anthropic, OpenAI, Google, GitHub, AWS, Slack, JWT, Bearer, URI credentials, PEM keys, and generic secrets before DB/report writes; `audit_log` rows are SHA-256 hash-chained (`verify_audit_chain()`).
@@ -296,7 +296,7 @@ All 10 official English report templates live in `skills/qualityboard-ai/assets/
 
 ## Automated Verification & Test Results
 
-Verification commands executed on `development/v1.0.0` (Python `3.12.3` / `3.12.16` on Linux):
+Historical verification reported for baseline commit aeba4f6 on Linux:
 
 | Check | Command | Status | Observed Result |
 | :--- | :--- | :--- | :--- |
@@ -315,7 +315,7 @@ Verification commands executed on `development/v1.0.0` (Python `3.12.3` / `3.12.
 ## Known Limitations
 
 1. **Host Scheduling Dependency:** Background recurrence requires an external OS scheduler (`schtasks`, `cron`, `systemd`) or agent runtime; `SKILL.md` does not run background daemons autonomously.
-2. **Same-UID Host Boundary:** In hosts without `PreToolUse` hooks (such as OpenAI Codex) or when shell processes execute as the exact same OS user outside hook interception, hard enforcement against direct disk access requires configuring `QUALITYBOARD_OWNER_SECRET` or OS-level user isolation.
+2. **Host Boundary:** Production enforcement requires OS isolation for approval credentials, SQLite state, and installed engine code. A same-user process with unrestricted writes can forge local governance state.
 3. **Subagent Availability Varies by Host:** Hosts without isolated subagent delegation fall back to grounded simulated evaluations (`execution_mode=simulated_independent`) with mandatory disclosure.
 4. **CLI Multilingual Translation:** When passing raw Arabic text straight to `qualityboard_cli.py`, all fields normalize safely to English; supplying `--english-translation` provides full idiomatic narrative prose rather than keyword glosses.
 5. **Unverified External CLI Runtimes:** Live execution in OpenAI Codex CLI, Anthropic Claude Code CLI, and fresh Antigravity desktop startup remains `NOT TESTED` until run in those environments.

@@ -7,7 +7,7 @@ description: >
   loops with persistent SQLite memory. Understands English, Modern Standard Arabic,
   Gulf Arabic dialects, and mixed requests while producing professional English deliverables.
 license: PolyForm-Noncommercial-1.0.0
-compatibility: Designed for Agent Skills compatible runtimes with Python 3.10+ and SQLite3 (no external paid APIs required). Host-level hook enforcement tested in Antigravity/Claude PreToolUse schemas; Codex and Claude CLI runtimes not directly installed on build host.
+compatibility: Designed for Agent Skills compatible runtimes with Python 3.10+ and SQLite3 (no external paid APIs required). Owner approval requires a host-managed credential verifier and a trusted operator environment.
 metadata:
   author: Ahmed Alansari
   version: "1.0.0"
@@ -21,8 +21,8 @@ Executive governance, human-in-the-loop authorization, and continuous PDCA quali
 ## 1. Mandatory Operational Rules
 
 1. **English-Only Artifacts:** Regardless of user input language (English, Modern Standard Arabic, Gulf Arabic, or mixed), write **all** persisted state, reports, board minutes, plans, and deliverables in professional English. See [Multilingual Intake](references/multilingual-intake.md).
-2. **Evidence-Only Verification:** Never fabricate KPIs or pass statuses. Real PDCA execution (`--live` / `dry_run=False`) requires empirical telemetry via `--metrics-file` or a verified evaluator producing SHA-256 artifact checksums inside the workspace. Simulations (`--dry-run`) are permanently labeled `SIMULATED_DRY_RUN` (`verified=False`) and never mark objectives `COMPLETED`.
-3. **Fail-Closed Human Owner Gate:** Do **not** execute PDCA cycles before explicit human Owner approval of the active plan version. Reject AI/agent self-approvals, silence, and ambiguous/hedged phrasing (demand clarification). Support `QUALITYBOARD_OWNER_SECRET` HMAC/secret verification and optional host-level [PreToolUse Guard](scripts/pretool_guard.py) hooks (`--install-hooks`).
+2. **Evidence-Only Verification:** Never fabricate KPIs or pass statuses. Real PDCA execution (`--live` / `dry_run=False`) requires empirical telemetry via `--metrics-file` or a trusted evaluator, with approved targets and SHA-256 checked workspace artifacts. Simulations (`--dry-run`) are permanently labeled `SIMULATED_DRY_RUN` (`verified=False`) and never mark objectives `COMPLETED`.
+3. **Fail-Closed Human Owner Gate:** Do **not** execute PDCA cycles before explicit human Owner approval of the active plan version. Reject AI/agent self-approvals, silence, and ambiguous/hedged phrasing (demand clarification). The Owner authorizes from a trusted terminal using a credential pinned by the host policy. Treat chat approval as a handoff to the Owner and wait for the authenticated plan record. Optional host [PreToolUse Guard](scripts/pretool_guard.py) hooks supplement host isolation.
 4. **Honest Independence & Scheduling Disclosure:** Use genuine isolated subagents (`execution_mode: "subagent"`) when the host runtime supports them; otherwise use separate role passes (`execution_mode: "simulated_independent"`) and explicitly disclose the limitation. Never claim `SKILL.md` runs background cron daemons or auto-registers host tasks.
 
 ## 2. Four-Executive Architecture
@@ -40,7 +40,7 @@ Follow [Board Governance Protocol](references/board-governance.md) and [PDCA Qua
 2. **Phase 02 — Independent Assessments:** Run 4 isolated subagents via `assess-role --mode subagent` (or `assess-panel --mode simulated_independent`).
 3. **Phase 03 — Board Meeting:** Synthesize positions, challenges, dissents, and resolutions via `board-meeting`.
 4. **Phase 04 — Strategic Action Plan:** Draft versioned plan + guardrails (`--frequency`, `--custom-hours`) via `draft-plan`, then render `owner-approval-request`.
-5. **Phase 05 — Mandatory Owner Approval:** Record verified human decision (`APPROVE`, `REJECT`, `AMEND`, `PAUSE`, `CANCEL`) via `owner-decision`.
+5. **Phase 05 — Mandatory Owner Approval:** Present the request. The Owner uses `owner-decision --interactive` in a trusted terminal. Verify the stored approval channel and plan version before any cycle.
 6. **Phase 06 — Gated PDCA Execution:** Run measured iterations via `run-cycle --metrics-file <json>` (or non-advancing simulation `--dry-run`). Automatically mark `OPEN` quality findings `VERIFIED_RESOLVED` **only** when the corresponding KPI passes with verified SHA-256 evidence.
 
 ## 4. Security, Packaging, and Host Hook Safeguards

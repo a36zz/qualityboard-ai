@@ -435,9 +435,15 @@ class QualityBoardStore:
         active_plan_version: int | None = None,
         actor: str = "GOVERNANCE_ENGINE",
         reason: str = "",
-    ) -> None:
+        expected_state: tuple[str, int] | None = None,
+    ) -> bool:
         now = utc_now_iso()
         with self.connect(immediate=True) as conn:
+            if expected_state is not None and conn.execute(
+                "SELECT 1 FROM objectives WHERE id = ? AND status = ? AND active_plan_version = ?",
+                (objective_id, *expected_state),
+            ).fetchone() is None:
+                return False
             if active_plan_version is not None:
                 conn.execute(
                     "UPDATE objectives SET status = ?, active_plan_version = ?, updated_at = ? WHERE id = ?",
@@ -455,6 +461,7 @@ class QualityBoardStore:
                 detail={"status": status, "active_plan_version": active_plan_version, "reason": reason},
                 conn=conn,
             )
+        return True
 
     def save_assessment(
         self,

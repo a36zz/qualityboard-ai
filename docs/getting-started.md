@@ -56,12 +56,12 @@ Execution attempts before explicit Owner approval fail deterministically (`Gover
 
 ## 4. Human Owner Decision (Phase 05)
 
+Configure the [host Owner policy](security.md) first. The Owner runs the following command in a trusted terminal and enters the credential at the hidden prompt.
+
 ```bash
 python3 "$CLI" --workspace "$WS" owner-decision \
   --objective-id service-qa-01 \
-  --decision "APPROVE" \
-  --owner "Ahmed Alansari" \
-  --rationale "Approved 48h empirical quality monitoring plan."
+  --owner "<Owner name>" --interactive
 ```
 
 *Note:* Ambiguous phrases (such as `maybe`, `noted`, or `ok`) and AI actor names (`CEO`, `AGENT`, etc.) are rejected cleanly.
@@ -80,32 +80,43 @@ python3 "$CLI" --workspace "$WS" run-cycle --objective-id service-qa-01 --dry-ru
 
 ```bash
 mkdir -p "$WS/metrics"
-echo "Test run log evidence" > "$WS/metrics/test_output.log"
-SHA=$(sha256sum "$WS/metrics/test_output.log" | awk '{print $1}')
+# Example for a workspace with exactly one unittest at tests/test_release_gate.py.
+# The result is derived from the process exit status and the runner summary.
+python3 - "$WS" <<'PYTHON'
+import hashlib
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
 
-cat > "$WS/metrics/cycle1.json" <<EOF
-{
-  "actions_executed": ["Executed workspace pytest suite cleanly."],
-  "evidence": [
-    {
-      "evidence_type": "test_run_log",
-      "description": "Pytest execution log verified on disk",
-      "artifact_path": "metrics/test_output.log",
-      "checksum_sha256": "$SHA",
-      "verified": true
-    }
-  ],
-  "kpi_results": [
-    {"name": "Unit Test Pass Rate", "target": "100.0", "actual": "100.0", "unit": "%", "status": "PASS"}
-  ]
+ws = Path(sys.argv[1]).resolve()
+run = subprocess.run(
+    [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-p", "test_release_gate.py"],
+    cwd=ws, capture_output=True, check=False,
+)
+log = run.stdout + run.stderr
+if b"Ran 1 test " not in log or run.returncode not in {0, 1}:
+    raise SystemExit("Expected one executed test and a valid test-run result.")
+if not re.search(rb"(?m)^(?:OK|FAILED \(failures=1\))$", log):
+    raise SystemExit("Unexpected test runner summary.")
+path = "metrics/test_output.log"
+(ws / path).write_bytes(log)
+metrics = {
+    "evidence": [{"artifact_path": path, "checksum_sha256": hashlib.sha256(log).hexdigest()}],
+    "kpi_results": [{"name": "Unit Test Pass Rate", "actual": 100 if run.returncode == 0 else 0,
+                     "evidence_ref": path}],
 }
-EOF
+(ws / "metrics/cycle1.json").write_text(json.dumps(metrics), encoding="utf-8")
+PYTHON
 
 python3 "$CLI" --workspace "$WS" run-cycle \
   --objective-id service-qa-01 \
   --live \
   --metrics-file metrics/cycle1.json
 ```
+
+KPI definitions accept an @bt@operator@bt@ of @bt@==@bt@, @bt@!=@bt@, @bt@>=@bt@, @bt@<=@bt@, @bt@>@bt@, or @bt@<@bt@. A named comparison in the acceptance criteria can supply the operator. Otherwise the default is equality. Numeric targets and actual values must be finite, and boolean values use equality or inequality.
 
 Render the full historical report preserving every cycle, plan version, finding, and checksum ledger:
 
