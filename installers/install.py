@@ -7,8 +7,10 @@ import argparse
 import hashlib
 import json
 import os
+import shlex
 import shutil
 import stat
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -178,27 +180,20 @@ def _merge_hook_entry(hook_file: Path, *, matcher: str, command: str) -> dict[st
     for entry in pre_tool_list:
         if isinstance(entry, dict):
             hooks = entry.get("hooks") or []
-            guard_hooks = [
+            remaining = [
                 hook for hook in hooks
-                if isinstance(hook, dict) and "pretool_guard.py" in str(hook.get("command", ""))
+                if not isinstance(hook, dict) or "pretool_guard.py" not in str(hook.get("command", ""))
             ]
-            if guard_hooks:
+            if len(remaining) != len(hooks):
                 already_present = True
-                if entry.get("matcher") != matcher or len(hooks) != len(guard_hooks):
-                    entry["hooks"] = [hook for hook in hooks if hook not in guard_hooks]
-                    if not entry["hooks"]:
-                        continue
+                if not remaining:
+                    continue
+                entry = {**entry, "hooks": remaining}
         retained_entries.append(entry)
-    pre_tool_list[:] = retained_entries
-    if not any(
-        isinstance(entry, dict) and entry.get("matcher") == matcher
-        and any(isinstance(hook, dict) and hook.get("command") == command for hook in entry.get("hooks", []))
-        for entry in pre_tool_list
-    ):
-        pre_tool_list.append({
-            "matcher": matcher,
-            "hooks": [{"type": "command", "command": command, "timeout": 5}],
-        })
+    pre_tool_list[:] = [
+        *retained_entries,
+        {"matcher": matcher, "hooks": [{"type": "command", "command": command, "timeout": 5}]},
+    ]
     hook_file.parent.mkdir(parents=True, exist_ok=True)
     hook_file.write_text(json.dumps(existing, indent=2) + "\n", encoding="utf-8")
     return {
@@ -213,19 +208,21 @@ def _deploy_hooks_for_target(target_item: dict[str, str]) -> dict[str, Any]:
     hook_sys = target_item["hook_system"]
     base_root = Path(target_item["root"])
     guard_script = Path(target_item["dest"]) / "scripts" / "pretool_guard.py"
+    args = [sys.executable, str(guard_script)]
+    command = subprocess.list2cmdline(args) if os.name == "nt" else shlex.join(args)
     if hook_sys == "antigravity":
         hook_file = base_root / ".agents" / "hooks.json"
         return _merge_hook_entry(
             hook_file,
             matcher=".*",
-            command=f"python3 {guard_script}",
+            command=command,
         )
     if hook_sys == "claude":
         hook_file = base_root / ".claude" / "settings.json"
         return _merge_hook_entry(
             hook_file,
             matcher=".*",
-            command=f"python3 {guard_script}",
+            command=command,
         )
     return {
         "hook_file": None,

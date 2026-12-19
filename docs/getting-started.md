@@ -56,7 +56,7 @@ Execution attempts before explicit Owner approval fail deterministically (`Gover
 
 ## 4. Human Owner Decision (Phase 05)
 
-Configure the [host Owner policy](security.md) first. The Owner runs the following command in a trusted terminal and enters the credential at the hidden prompt.
+Configure the [host Owner policy](security.md#provision-the-verifier) first. The Owner runs the following command in a trusted terminal and enters the credential at the hidden prompt.
 
 ```bash
 python3 "$CLI" --workspace "$WS" owner-decision \
@@ -116,7 +116,7 @@ python3 "$CLI" --workspace "$WS" run-cycle \
   --metrics-file metrics/cycle1.json
 ```
 
-KPI definitions accept an @bt@operator@bt@ of @bt@==@bt@, @bt@!=@bt@, @bt@>=@bt@, @bt@<=@bt@, @bt@>@bt@, or @bt@<@bt@. A named comparison in the acceptance criteria can supply the operator. Otherwise the default is equality. Numeric targets and actual values must be finite, and boolean values use equality or inequality.
+KPI definitions accept an `operator` of `==`, `!=`, `>=`, `<=`, `>`, or `<`. A named comparison in the acceptance criteria can supply the operator. Otherwise the default is equality. Numeric targets and actual values must be finite, and boolean values use equality or inequality.
 
 Render the full historical report preserving every cycle, plan version, finding, and checksum ledger:
 
@@ -126,3 +126,101 @@ python3 "$CLI" --workspace "$WS" report \
   --type final-completion-report \
   --output reports/final-completion-report.md
 ```
+
+## Controlled beta verification
+
+Use a disposable workspace on a host where the administrator has provisioned the [Owner verifier](security.md#provision-the-verifier). The commands use a POSIX shell and Python 3. Run them from the verified repository checkout. Use the same workspace in the Codex session and the trusted Owner terminal.
+
+```sh
+WS="$(mktemp -d)"
+python3 installers/install.py --platform codex --scope project --target "$WS"
+python3 installers/install.py --platform codex --scope project --target "$WS" --verify-only
+CLI="$WS/.agents/skills/qualityboard-ai/scripts/qualityboard_cli.py"
+q() { python3 "$CLI" --workspace "$WS" --json "$@"; }
+```
+
+### Prepare the plan and stop at the gate
+
+Start a signed-in Codex session rooted at `$WS`. Select `$qualityboard-ai` and ask it to prepare objective `beta-calculator`. Limit the scope to one local calculator and its unit test. Ask for a manual plan with a two-cycle limit and the numeric KPI `Unit Test Pass Rate == 100%`. Have Codex show the four assessments, board minutes, and Owner approval request, then stop. Record whether the assessments ran in isolated subagents or used the disclosed simulated-independent mode.
+
+In the trusted Owner terminal, inspect the plan and confirm the cycle gate before approving. The second command must return a governance authorization error.
+
+```sh
+q report --objective-id beta-calculator --type owner-approval-request
+q run-cycle --objective-id beta-calculator --dry-run
+```
+
+### Approve personally
+
+Run the following from the trusted Owner terminal. After reviewing the plan version, scope, KPI, and two-cycle limit, type `APPROVE` at the decision prompt, give a rationale, and enter the credential at the hidden prompt.
+
+```sh
+q owner-decision --objective-id beta-calculator --owner "Your Name" --interactive
+```
+
+Check that the returned decision is `APPROVE`, the plan version is the reviewed version, and the channel is `owner_credential_verified`.
+
+### Measure both cycles
+
+In the authorized workspace, create the fixture and its test. The first implementation intentionally subtracts, while the test expects addition.
+
+```sh
+cat > "$WS/calculator.py" <<'PYTHON'
+def add(left, right):
+    return left - right
+PYTHON
+cat > "$WS/test_calculator.py" <<'PYTHON'
+import unittest
+from calculator import add
+
+class CalculatorTest(unittest.TestCase):
+    def test_add(self):
+        self.assertEqual(add(2, 2), 4)
+PYTHON
+
+measure() {
+  python3 - "$WS" "$1" <<'PYTHON'
+import hashlib
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+ws, cycle = Path(sys.argv[1]), int(sys.argv[2])
+run = subprocess.run([sys.executable, "-B", "-m", "unittest", "-v", "test_calculator"],
+                     cwd=ws, capture_output=True, check=False)
+log = run.stdout + run.stderr
+expected = {0: rb"(?m)^OK\r?$", 1: rb"(?m)^FAILED \(failures=1\)\r?$"}
+if not re.search(rb"(?m)^Ran 1 test in ", log) or run.returncode not in expected:
+    raise SystemExit("The expected single test did not run.")
+if not re.search(expected[run.returncode], log):
+    raise SystemExit("The unittest summary did not match its exit status.")
+(ws / "metrics").mkdir(exist_ok=True)
+artifact = f"metrics/cycle{cycle}.log"
+(ws / artifact).write_bytes(log)
+metrics = {
+    "evidence": [{"artifact_path": artifact, "checksum_sha256": hashlib.sha256(log).hexdigest()}],
+    "kpi_results": [{"name": "Unit Test Pass Rate", "actual": 100 if run.returncode == 0 else 0,
+                     "evidence_ref": artifact}],
+}
+(ws / f"metrics/cycle{cycle}.json").write_text(json.dumps(metrics), encoding="utf-8")
+PYTHON
+}
+
+measure 1 && q run-cycle --objective-id beta-calculator --live --metrics-file metrics/cycle1.json
+```
+
+Confirm the first run recorded `FAIL` and opened a finding. Change only the calculator implementation and run the identical test again.
+
+```sh
+cat > "$WS/calculator.py" <<'PYTHON'
+def add(left, right):
+    return left + right
+PYTHON
+
+measure 2 && q run-cycle --objective-id beta-calculator --live --metrics-file metrics/cycle2.json
+q report --objective-id beta-calculator --type final-completion-report --output reports/final-completion-report.md
+```
+
+Confirm `PASS` in cycle two, `VERIFIED_RESOLVED` for the first-cycle finding, `COMPLETED` for the objective, and a valid audit chain. Retain both unittest logs and their SHA-256 values with the final report. To verify the Codex runtime, have the signed-in session execute the two measured cycles after the Owner handoff. A standalone CLI run verifies the engine and local approval path.

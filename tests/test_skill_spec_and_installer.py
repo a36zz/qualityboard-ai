@@ -209,3 +209,31 @@ def test_installer_cli_verify_and_hooks_flags_subprocess(tmp_path: Path) -> None
     assert ver_json["action"] == "verify"
     assert all(r["verified"] is True for r in ver_json["results"])
 
+
+
+def test_hook_reinstall_replaces_stale_command_and_runs_from_path_with_spaces(tmp_path: Path) -> None:
+    target = tmp_path / "workspace with spaces"
+    settings = target / ".claude" / "settings.json"
+    settings.parent.mkdir(parents=True)
+    other_hook = {"type": "command", "command": "echo external-hook"}
+    stale_hook = {"type": "command", "command": 'python3 "/stale location/pretool_guard.py"'}
+    settings.write_text(json.dumps({
+        "hooks": {"PreToolUse": [
+            {"matcher": ".*", "hooks": [stale_hook]},
+            {"matcher": "Edit", "hooks": [other_hook, stale_hook]},
+        ]},
+    }), encoding="utf-8")
+
+    for _ in range(2):
+        installer.install_skill(platform="claude", scope="project", target_dir=target, install_hooks=True)
+
+    entries = json.loads(settings.read_text(encoding="utf-8"))["hooks"]["PreToolUse"]
+    assert entries[0] == {"matcher": "Edit", "hooks": [other_hook]}
+    assert len(entries) == 2
+    assert entries[1]["matcher"] == ".*"
+    hook, = entries[1]["hooks"]
+    result = subprocess.run(
+        hook["command"], shell=True, cwd=target, text=True, capture_output=True, check=True,
+        input=json.dumps({"tool_name": "Read", "tool_input": {"file_path": "test_calculator.py"}}),
+    )
+    assert json.loads(result.stdout)["hookSpecificOutput"]["permissionDecision"] == "allow"

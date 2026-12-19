@@ -13,6 +13,29 @@ The host administrator provisions a verifier containing the 64 hexadecimal digit
 
 The Owner uses `owner-decision --objective-id <id> --owner "<name>" --interactive` in a trusted terminal and enters the credential at the hidden prompt. The engine rejects unavailable policies and incorrect credentials. A TTY and a caller-provided actor or channel label supply no authentication. An optional HMAC integration requires `QUALITYBOARD_OWNER_SECRET` to match the host verifier and a tag over `<objective_id>:<plan_version>:<APPROVE_or_RESUME>:<approval_challenge_hash>`. Keep the secret out of agent environments and logs. `QUALITYBOARD_REQUIRE_HUMAN_TTY=1` and `QUALITYBOARD_REQUIRE_CHALLENGE=1` add terminal and challenge checks.
 
+### Provision the verifier
+
+Use a trusted test machine or VM. On a machine with an existing Owner policy, use the current credential or start on a separate machine. The policy is shared by QualityBoard workspaces on that machine.
+
+1. In a private password manager, generate and store a random printable credential with at least 256 bits of entropy. A 64-character random hexadecimal credential is one option.
+2. In the trusted Owner terminal, compute the verifier. The prompt hides the credential, and the command prints its digest.
+
+   ```sh
+   python3 -c 'import getpass, hashlib; print(hashlib.sha256(getpass.getpass("Owner credential: ").encode("utf-8")).hexdigest())'
+   ```
+
+3. On Linux or macOS, the administrator creates `/etc/qualityboard` owned by root with mode `0755` and writes the digest as one line in `/etc/qualityboard/owner.sha256`. Set the file owner to root and mode to `0644`. For example, on a fresh host:
+
+   ```sh
+   sudo install -d -m 0755 -o root -g "$(id -gn root)" /etc/qualityboard
+   sudoedit /etc/qualityboard/owner.sha256
+   sudo chown root:"$(id -gn root)" /etc/qualityboard/owner.sha256
+   sudo chmod 0644 /etc/qualityboard/owner.sha256
+   ```
+
+   Paste only the digest into the editor. On Windows, compute the digest using `python.exe`, then have an administrator save it as a single ASCII line at `ProgramData\QualityBoard\owner.sha256` on the Windows system drive. Set ACLs on the directory and file so Administrators and SYSTEM can write and the governance process can read. Check inherited permissions for other users before using the host for approval.
+4. Keep the plaintext credential in the password manager. Enter it only at the trusted terminal's hidden approval prompt. See the [controlled beta verification](getting-started.md#controlled-beta-verification) for the full handoff and expected evidence.
+
 ## Host limits
 
 The opt-in PreToolUse guard handles events the host delivers. It denies agent-side Owner decisions and resumes regardless of language. It denies recognized shell wrappers, direct interpreter access, and direct access to protected code and database paths. Direct cycle commands are checked against the current approval and live telemetry requirements. Other tool actions can require interactive host authorization. Configure the host to enforce these decisions and verify matcher and tool routing in the target runtime. The installer generates Antigravity and Claude Code hook configurations. Codex installation provides skill discovery and leaves sandbox and tool policy to its host.
