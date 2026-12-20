@@ -11,6 +11,7 @@ compatibility: Designed for Agent Skills compatible runtimes with Python 3.10+ a
 metadata:
   author: Ahmed Alansari
   version: "1.0.0"
+  release_status: released
   classification: Source-Available
 ---
 

@@ -1,8 +1,8 @@
 # Changelog
 
-## V1.0.0 Beta candidate
+## V1.0.0
 
-Pending Owner acceptance on `development/v1.0.0`. [Candidate notes](docs/release-notes-v1.0.0.md)
+[Release notes](docs/release-notes-v1.0.0.md) · [GitHub release](https://github.com/a36zz/qualityboard-ai/releases/tag/v1.0.0)
 
 ### Added
 

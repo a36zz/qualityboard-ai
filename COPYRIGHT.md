@@ -16,7 +16,7 @@ Required Notice: Copyright © 2026 Ahmed Alansari (https://github.com/a36zz/qual
 
 ## Distribution License
 
-QualityBoard AI v1.0.0 and its accompanying documentation, Agent Skills definitions, scripts, templates, examples, and tests are prepared for distribution under the official, unmodified **PolyForm Noncommercial License 1.0.0**, subject to final Owner approval prior to release.
+QualityBoard AI v1.0.0 and its accompanying documentation, Agent Skills definitions, scripts, templates, examples, and tests are distributed under the unmodified **PolyForm Noncommercial License 1.0.0**.
 
 - Full license text: [LICENSE](LICENSE)
 - Official upstream reference: https://polyformproject.org/licenses/noncommercial/1.0.0/
@@ -33,7 +33,7 @@ Under the PolyForm Noncommercial License 1.0.0:
 The initial repository commit (`3f7c3c7f4b9ab107f63b2d5e74888fdceddcb5b7`, created during initial repository scaffolding on `main`) included a placeholder `MIT License` file.
 
 1. Git commit history has been preserved intact without rewriting history.
-2. As of `development/v1.0.0` (pending Owner approval before merge and public distribution), `LICENSE` has been updated to the **PolyForm Noncommercial License 1.0.0** because the MIT License permits unrestricted commercial use and resale, which conflicts with the QualityBoard AI distribution model.
+2. The V1.0.0 distribution uses the **PolyForm Noncommercial License 1.0.0** under the project's noncommercial distribution model.
 3. Changing the license from `v1.0.0` onward is prospective and does **not** retroactively revoke any rights that may have been validly granted under the earlier MIT-licensed commit (`3f7c3c7`).
 
 ## Enforcement Scope

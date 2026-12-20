@@ -14,7 +14,7 @@ Cross-platform installation checks compared 32 files per installed package with 
 ## Reproducible evidence
 
 - The baseline passed 59 automated tests locally. GitHub Actions passed the Python 3.10, 3.11, and 3.12 matrix, including specification validation, installer parity, and ZIP packaging. [CI run](https://github.com/a36zz/qualityboard-ai/actions/runs/50536894606)
-- The controlled CLI run exercised four simulated-independent roles, plan v1, and a verifier at the production policy path in an isolated Linux namespace. A fixture credential authorized the plan. One actual unit test failed in the first cycle and passed after a calculator code correction in the second. The finding resolved, both log digests matched, and the audit chain verified. [Owner walkthrough](getting-started.md#controlled-beta-verification)
+- The controlled CLI run exercised four simulated-independent roles, plan v1, and a verifier at the production policy path in an isolated Linux namespace. A fixture credential authorized the plan. One actual unit test failed in the first cycle and passed after a calculator code correction in the second. The finding resolved, both log digests matched, and the audit chain verified. [Owner walkthrough](getting-started.md#controlled-runtime-verification)
 - Generated systemd service and timer units for 36-, 48-, and 72-hour intervals passed static validation. Windows task XML and interval calculations have automated coverage. Live Windows registration and background task execution remain unverified. [Scheduling guide](scheduling.md)
 
-Public beta acceptance awaits a signed-in runtime walkthrough with personal Owner approval and two measured cycles.
+A signed-in runtime walkthrough with personal Owner approval and two measured cycles remains unverified.

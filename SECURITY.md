@@ -10,7 +10,7 @@
 
 | Version | Security Support Status | Notes |
 | :--- | :--- | :--- |
-| `development/v1.0.0` (Pre-release) | Active Development | Pending Owner review and v1.0.0 approval |
+| `v1.0.0` | Current release | See the [security architecture and host limits](docs/security.md). |
 | Prior initial scaffolding (`3f7c3c7`) | Unsupported | Placeholder repository scaffolding only |
 
 ## 2. Reporting a Vulnerability

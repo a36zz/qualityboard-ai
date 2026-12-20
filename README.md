@@ -1,8 +1,8 @@
-# ![QualityBoard AI V1.0.0 Beta](docs/assets/qualityboard-banner.svg)
+# ![QualityBoard AI V1.0.0](docs/assets/qualityboard-banner.svg)
 
 QualityBoard AI turns a quality objective into a versioned action plan, routes it to a human Owner for approval, and tracks improvement through measured Plan–Do–Check–Act (PDCA) cycles. The project combines an Agent Skills package with a local Python 3.10+ engine and SQLite. The engine uses the Python standard library.
 
-**Beta candidate** · Pending Owner acceptance
+[**Download V1.0.0**](https://github.com/a36zz/qualityboard-ai/releases/tag/v1.0.0)
 
 [Quick start](#quick-start) · [Compatibility](#compatibility) · [Verification](#verification) · [License](#author-and-license)
 
@@ -111,11 +111,11 @@ q run-cycle --objective-id quality-gate --live --metrics-file metrics/cycle1.jso
 q report --objective-id quality-gate --type final-completion-report
 ```
 
-The [controlled beta walkthrough](docs/getting-started.md#controlled-beta-verification) includes a measurement producer and two reproducible cycles. [Synthetic demonstrations](examples/README.md) cover software quality, data quality, and AI output evaluation.
+The [controlled runtime walkthrough](docs/getting-started.md#controlled-runtime-verification) includes a measurement producer and two reproducible cycles. [Synthetic demonstrations](examples/README.md) cover software quality, data quality, and AI output evaluation.
 
 ## Compatibility
 
-| Runtime | Installation and discovery | End-to-end beta verification |
+| Runtime | Installation and discovery | Runtime verification |
 | --- | --- | --- |
 | **Standalone Python CLI** | Verified on Linux with Python 3.10–3.12 in CI | Two measured cycles completed under an isolated test credential. |
 | **Google Antigravity** | Installer parity and generated hook command verified on Linux | Fresh-session invocation and live hook delivery unverified. |
@@ -128,7 +128,7 @@ See the [compatibility guide](docs/compatibility.md) for the scope of each check
 
 The implementation baseline `6fec2d7` passed **59 tests** locally and the GitHub Actions matrix on **Python 3.10, 3.11, and 3.12**. Skill validation, 32-file installation parity, and local ZIP packaging passed. [CI results](https://github.com/a36zz/qualityboard-ai/actions/runs/50536894606)
 
-In the controlled CLI run, the single calculator test failed in cycle 1 (**0%**, finding opened) and passed after a code correction in cycle 2 (**100%**, finding verified resolved). The runner logs matched their recorded SHA-256 digests, the objective completed, and the audit chain verified. The credential was provisioned for the test. Public beta acceptance awaits the Owner-led runtime walkthrough.
+In the controlled CLI run, the single calculator test failed in cycle 1 (**0%**, finding opened) and passed after a code correction in cycle 2 (**100%**, finding verified resolved). The runner logs matched their recorded SHA-256 digests, the objective completed, and the audit chain verified. The credential was provisioned for the test. The Owner-led walkthrough in a signed-in agent runtime remains unverified.
 
 ## Security and operating limits
 
@@ -137,7 +137,7 @@ In the controlled CLI run, the single calculator test failed in cycle 1 (**0%**,
 - **Tool policy.** Optional hooks apply to events the host delivers. Validate host routing and permissions before relying on them. Input screening and secret redaction cover recognized patterns.
 - **Scheduling.** A scheduler or operator must launch each cycle. Generated systemd units for 36, 48, and 72 hours passed static validation. Live background scheduling and Windows task registration remain unverified.
 
-Read the [security architecture](docs/security.md), [scheduling guide](docs/scheduling.md), and [beta candidate notes](docs/release-notes-v1.0.0.md).
+Read the [security architecture](docs/security.md), [scheduling guide](docs/scheduling.md), and [V1.0.0 release notes](docs/release-notes-v1.0.0.md).
 
 ## Author and license
 
