@@ -34,7 +34,7 @@ Use a trusted test machine or VM. On a machine with an existing Owner policy, us
    ```
 
    Paste only the digest into the editor. On Windows, compute the digest using `python.exe`, then have an administrator save it as a single ASCII line at `ProgramData\QualityBoard\owner.sha256` on the Windows system drive. Set ACLs on the directory and file so Administrators and SYSTEM can write and the governance process can read. Check inherited permissions for other users before using the host for approval.
-4. Keep the plaintext credential in the password manager. Enter it only at the trusted terminal's hidden approval prompt. See the [controlled beta verification](getting-started.md#controlled-beta-verification) for the full handoff and expected evidence.
+4. Keep the plaintext credential in the password manager. Enter it only at the trusted terminal's hidden approval prompt. See the [controlled runtime verification](getting-started.md#controlled-runtime-verification) for the full handoff and expected evidence.
 
 ## Host limits
 

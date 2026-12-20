@@ -1,13 +1,13 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 288" width="1200" height="288" role="img" aria-labelledby="title description">
   <title id="title">QualityBoard AI</title>
-  <desc id="description">Version 1.0.0 Beta. A dark navy banner with a mint four-node board mark.</desc>
+  <desc id="description">Version 1.0.0. A dark navy banner with a mint four-node board mark.</desc>
   <rect x="1" y="1" width="1198" height="286" rx="16" fill="#101a2a" stroke="#304259" stroke-width="2"/>
   <path d="M68 54h54" stroke="#77ddbd" stroke-width="3" stroke-linecap="round"/>
   <g font-family="system-ui, -apple-system, 'Segoe UI', sans-serif">
     <text x="66" y="136" fill="#f5f8fc" font-size="74" font-weight="700" letter-spacing="-2">QualityBoard AI</text>
     <text x="69" y="185" fill="#bfcde0" font-size="29">Evidence-based quality governance</text>
   </g>
-  <text x="70" y="242" fill="#77ddbd" font-family="ui-monospace, 'SFMono-Regular', Consolas, monospace" font-size="21" letter-spacing="2">V1.0.0 BETA</text>
+  <text x="70" y="242" fill="#77ddbd" font-family="ui-monospace, 'SFMono-Regular', Consolas, monospace" font-size="21" letter-spacing="2">V1.0.0</text>
   <g transform="translate(984 144)">
     <rect x="-77" y="-77" width="154" height="154" rx="22" fill="#142337" stroke="#304259" stroke-width="2"/>
     <path d="M-34-34H34V34H-34Z" fill="none" stroke="#77ddbd" stroke-width="2" stroke-opacity=".55"/>

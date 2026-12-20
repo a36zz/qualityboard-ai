@@ -127,7 +127,7 @@ python3 "$CLI" --workspace "$WS" report \
   --output reports/final-completion-report.md
 ```
 
-## Controlled beta verification
+## Controlled runtime verification
 
 Use a disposable workspace on a host where the administrator has provisioned the [Owner verifier](security.md#provision-the-verifier). The commands use a POSIX shell and Python 3. Run them from the verified repository checkout. Use the same workspace in the Codex session and the trusted Owner terminal.
 
@@ -141,13 +141,13 @@ q() { python3 "$CLI" --workspace "$WS" --json "$@"; }
 
 ### Prepare the plan and stop at the gate
 
-Start a signed-in Codex session rooted at `$WS`. Select `$qualityboard-ai` and ask it to prepare objective `beta-calculator`. Limit the scope to one local calculator and its unit test. Ask for a manual plan with a two-cycle limit and the numeric KPI `Unit Test Pass Rate == 100%`. Have Codex show the four assessments, board minutes, and Owner approval request, then stop. Record whether the assessments ran in isolated subagents or used the disclosed simulated-independent mode.
+Start a signed-in Codex session rooted at `$WS`. Select `$qualityboard-ai` and ask it to prepare objective `verification-calculator`. Limit the scope to one local calculator and its unit test. Ask for a manual plan with a two-cycle limit and the numeric KPI `Unit Test Pass Rate == 100%`. Have Codex show the four assessments, board minutes, and Owner approval request, then stop. Record whether the assessments ran in isolated subagents or used the disclosed simulated-independent mode.
 
 In the trusted Owner terminal, inspect the plan and confirm the cycle gate before approving. The second command must return a governance authorization error.
 
 ```sh
-q report --objective-id beta-calculator --type owner-approval-request
-q run-cycle --objective-id beta-calculator --dry-run
+q report --objective-id verification-calculator --type owner-approval-request
+q run-cycle --objective-id verification-calculator --dry-run
 ```
 
 ### Approve personally
@@ -155,7 +155,7 @@ q run-cycle --objective-id beta-calculator --dry-run
 Run the following from the trusted Owner terminal. After reviewing the plan version, scope, KPI, and two-cycle limit, type `APPROVE` at the decision prompt, give a rationale, and enter the credential at the hidden prompt.
 
 ```sh
-q owner-decision --objective-id beta-calculator --owner "Your Name" --interactive
+q owner-decision --objective-id verification-calculator --owner "Your Name" --interactive
 ```
 
 Check that the returned decision is `APPROVE`, the plan version is the reviewed version, and the channel is `owner_credential_verified`.
@@ -208,7 +208,7 @@ metrics = {
 PYTHON
 }
 
-measure 1 && q run-cycle --objective-id beta-calculator --live --metrics-file metrics/cycle1.json
+measure 1 && q run-cycle --objective-id verification-calculator --live --metrics-file metrics/cycle1.json
 ```
 
 Confirm the first run recorded `FAIL` and opened a finding. Change only the calculator implementation and run the identical test again.
@@ -219,8 +219,8 @@ def add(left, right):
     return left + right
 PYTHON
 
-measure 2 && q run-cycle --objective-id beta-calculator --live --metrics-file metrics/cycle2.json
-q report --objective-id beta-calculator --type final-completion-report --output reports/final-completion-report.md
+measure 2 && q run-cycle --objective-id verification-calculator --live --metrics-file metrics/cycle2.json
+q report --objective-id verification-calculator --type final-completion-report --output reports/final-completion-report.md
 ```
 
 Confirm `PASS` in cycle two, `VERIFIED_RESOLVED` for the first-cycle finding, `COMPLETED` for the objective, and a valid audit chain. Retain both unittest logs and their SHA-256 values with the final report. To verify the Codex runtime, have the signed-in session execute the two measured cycles after the Owner handoff. A standalone CLI run verifies the engine and local approval path.

@@ -34,7 +34,7 @@ Any commercial activity outside the permissions of the PolyForm Noncommercial Li
 
 ## 3. Historical License Note
 
-Prior to QualityBoard AI v1.0.0, initial repository scaffolding (`3f7c3c7`) carried a placeholder MIT License. Updating the license to PolyForm Noncommercial License 1.0.0 applies prospectively to QualityBoard AI v1.0.0 and subsequent versions (pending final Owner approval) and does not imply retroactive revocation of rights validly granted under the earlier commit.
+Prior to QualityBoard AI v1.0.0, initial repository scaffolding (`3f7c3c7`) carried a placeholder MIT License. Updating the license to PolyForm Noncommercial License 1.0.0 applies prospectively to QualityBoard AI v1.0.0 and subsequent versions and does not imply retroactive revocation of rights validly granted under the earlier commit.
 
 ## 4. Legal vs. Technical Boundaries
 
