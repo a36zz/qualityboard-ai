@@ -42,7 +42,7 @@
 
 Execution **remains blocked** until the human Owner submits an explicit decision for `{{PLAN_VERSION}}`. Silence, AI role/agent self-approvals, or ambiguous responses (`ok`, `noted`, `maybe`, conditional acceptance) are **never** treated as approval and force explicit clarification.
 
-Where `QUALITYBOARD_OWNER_SECRET` or host `PreToolUse` hooks are configured, cryptographic secret/HMAC and interactive confirmation apply before approval is recorded.
+The Owner must verify their credential against the host-managed policy before approval is recorded. Review this plan version and use the installed CLI from a trusted Owner terminal. Enter the credential at the hidden prompt.
 
 Valid Owner responses (supported in English, Modern Standard Arabic, Gulf Arabic dialects, or mixed phrasing):
 

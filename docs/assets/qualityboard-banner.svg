@@ -1,58 +1,21 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320" role="img" aria-label="QualityBoard AI — Intelligent Governance. Continuous Improvement.">
-  <defs>
-    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#0B132B"/>
-      <stop offset="55%" stop-color="#1C2541"/>
-      <stop offset="100%" stop-color="#0F4C5C"/>
-    </linearGradient>
-    <linearGradient id="accent" x1="0%" y1="0%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#2EC4B6"/>
-      <stop offset="100%" stop-color="#38BDF8"/>
-    </linearGradient>
-    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
-      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#FFFFFF" stroke-opacity="0.04" stroke-width="1"/>
-    </pattern>
-  </defs>
-
-  <rect width="1200" height="320" rx="18" fill="url(#bg)"/>
-  <rect width="1200" height="320" rx="18" fill="url(#grid)"/>
-
-  <!-- Decorative Shield / Board Node Emblem -->
-  <g transform="translate(88, 72)">
-    <rect x="0" y="0" width="152" height="176" rx="16" fill="#0F172A" fill-opacity="0.65" stroke="url(#accent)" stroke-width="2.5"/>
-    <circle cx="44" cy="52" r="18" fill="#1E293B" stroke="#2EC4B6" stroke-width="2"/>
-    <circle cx="108" cy="52" r="18" fill="#1E293B" stroke="#38BDF8" stroke-width="2"/>
-    <circle cx="44" cy="116" r="18" fill="#1E293B" stroke="#38BDF8" stroke-width="2"/>
-    <circle cx="108" cy="116" r="18" fill="#1E293B" stroke="#2EC4B6" stroke-width="2"/>
-    <line x1="62" y1="52" x2="90" y2="52" stroke="#2EC4B6" stroke-width="1.5" stroke-opacity="0.7"/>
-    <line x1="62" y1="116" x2="90" y2="116" stroke="#38BDF8" stroke-width="1.5" stroke-opacity="0.7"/>
-    <line x1="44" y1="70" x2="44" y2="98" stroke="#38BDF8" stroke-width="1.5" stroke-opacity="0.7"/>
-    <line x1="108" y1="70" x2="108" y2="98" stroke="#2EC4B6" stroke-width="1.5" stroke-opacity="0.7"/>
-    <text x="44" y="57" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" font-size="11" font-weight="700" fill="#E2E8F0" text-anchor="middle">CEO</text>
-    <text x="108" y="57" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" font-size="11" font-weight="700" fill="#E2E8F0" text-anchor="middle">CQO</text>
-    <text x="44" y="121" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" font-size="11" font-weight="700" fill="#E2E8F0" text-anchor="middle">CTO</text>
-    <text x="108" y="121" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" font-size="11" font-weight="700" fill="#E2E8F0" text-anchor="middle">CRO</text>
-    <text x="76" y="158" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="600" fill="#2EC4B6" text-anchor="middle">OWNER GATED PDCA</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 288" width="1200" height="288" role="img" aria-labelledby="title description">
+  <title id="title">QualityBoard AI</title>
+  <desc id="description">Version 1.0.0 Beta. A dark navy banner with a mint four-node board mark.</desc>
+  <rect x="1" y="1" width="1198" height="286" rx="16" fill="#101a2a" stroke="#304259" stroke-width="2"/>
+  <path d="M68 54h54" stroke="#77ddbd" stroke-width="3" stroke-linecap="round"/>
+  <g font-family="system-ui, -apple-system, 'Segoe UI', sans-serif">
+    <text x="66" y="136" fill="#f5f8fc" font-size="74" font-weight="700" letter-spacing="-2">QualityBoard AI</text>
+    <text x="69" y="185" fill="#bfcde0" font-size="29">Evidence-based quality governance</text>
   </g>
-
-  <!-- Title & Tagline -->
-  <text x="278" y="114" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" font-size="52" font-weight="800" fill="#F8FAFC" letter-spacing="-0.5">QualityBoard AI</text>
-  <rect x="278" y="130" width="210" height="4" rx="2" fill="url(#accent)"/>
-  <text x="278" y="168" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" font-size="24" font-weight="500" fill="#94E2D5">Intelligent Governance. Continuous Improvement.</text>
-  <text x="278" y="204" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" font-size="15.5" fill="#CBD5E1">Cross-Platform Agent Skills Framework • Virtual Executive Board • SQLite Persistent Memory</text>
-
-  <!-- Metadata Chips -->
-  <g transform="translate(278, 226)">
-    <rect x="0" y="0" width="118" height="32" rx="6" fill="#0F766E" fill-opacity="0.35" stroke="#2EC4B6" stroke-width="1"/>
-    <text x="59" y="21" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="600" fill="#CCFBF1" text-anchor="middle">Version 1.0.0</text>
-
-    <rect x="132" y="0" width="166" height="32" rx="6" fill="#1E293B" fill-opacity="0.8" stroke="#38BDF8" stroke-width="1"/>
-    <text x="215" y="21" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="600" fill="#BAE6FD" text-anchor="middle">Source-Available</text>
-
-    <rect x="312" y="0" width="268" height="32" rx="6" fill="#1E293B" fill-opacity="0.8" stroke="#64748B" stroke-width="1"/>
-    <text x="446" y="21" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="600" fill="#E2E8F0" text-anchor="middle">Antigravity • Codex • Claude Code</text>
-
-    <rect x="594" y="0" width="234" height="32" rx="6" fill="#1E293B" fill-opacity="0.8" stroke="#64748B" stroke-width="1"/>
-    <text x="711" y="21" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="600" fill="#E2E8F0" text-anchor="middle">Author: Ahmed Alansari</text>
+  <text x="70" y="242" fill="#77ddbd" font-family="ui-monospace, 'SFMono-Regular', Consolas, monospace" font-size="21" letter-spacing="2">V1.0.0 BETA</text>
+  <g transform="translate(984 144)">
+    <rect x="-77" y="-77" width="154" height="154" rx="22" fill="#142337" stroke="#304259" stroke-width="2"/>
+    <path d="M-34-34H34V34H-34Z" fill="none" stroke="#77ddbd" stroke-width="2" stroke-opacity=".55"/>
+    <g fill="#142337" stroke="#77ddbd" stroke-width="3">
+      <circle cx="-34" cy="-34" r="11"/>
+      <circle cx="34" cy="-34" r="11"/>
+      <circle cx="-34" cy="34" r="11"/>
+      <circle cx="34" cy="34" r="11"/>
+    </g>
   </g>
 </svg>

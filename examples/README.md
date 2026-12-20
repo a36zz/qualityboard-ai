@@ -16,9 +16,9 @@ This directory contains three self-contained, functional demonstrations using sy
 
 | Scenario | Directory | Key Highlight |
 | :--- | :--- | :--- |
-| 1. Software Quality Improvement | [01_software_quality_improvement](01_software_quality_improvement/README.md) | Two-cycle test-pass, lint, and complexity remediation over synthetic telemetry |
+| 1. Software Quality Improvement | [01_software_quality_improvement](01_software_quality_improvement/README.md) | Two-cycle test pass rate, lint, and coverage remediation over synthetic telemetry |
 | 2. Data Quality Monitoring | [02_data_quality_monitoring](02_data_quality_monitoring/README.md) | Batch schema validation, null-rate, and duplicate-ID detection across synthetic batches |
-| 3. AI Output Evaluation and Improvement | [03_ai_output_evaluation](03_ai_output_evaluation/README.md) | Owner `REJECT` on plan `v1` -> board revision `v2` -> `APPROVE` -> LLM groundedness/English-compliance PDCA loop |
+| 3. AI Output Evaluation and Improvement | [03_ai_output_evaluation](03_ai_output_evaluation/README.md) | Scripted rejection of plan v1, credential-verified approval of v2, and measured groundedness, schema compliance, and safe refusal |
 
 ## Running a Demonstration
 

@@ -20,7 +20,7 @@ Common errors raised by QualityBoard AI's fail-closed governance engine and how 
 **Symptom:** `Real PDCA execution requires empirical measurements via --metrics-file or kpi_evaluator`.
 
 **Resolution:**
-- For real execution (`dry_run=False`), supply a workspace-relative measurement file via `--live --metrics-file metrics/cycle1.json` containing measured `kpi_results` and workspace artifact paths for SHA-256 verification.
+- For real execution (`dry_run=False`), supply a workspace-relative measurement file via `--live --metrics-file metrics/cycle1.json` containing measured `kpi_results` and supporting workspace artifacts with their SHA-256 digests. The metrics file is recorded separately from the supporting evidence.
 - Use `--dry-run` explicitly only when testing workflow transitions without measurements (note: `--dry-run` permanently records `SIMULATED_DRY_RUN` and never sets `COMPLETED`).
 
 ---

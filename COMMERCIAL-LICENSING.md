@@ -42,11 +42,7 @@ Commercial licensing terms define legal permissions and obligations. QualityBoar
 
 ## 5. How to Request a Commercial License
 
-Direct all commercial licensing inquiries to the repository Owner, **Ahmed Alansari**, through the official GitHub repository channels:
-
-- Submit a structured request using the **Commercial Licensing Inquiry** issue template at:  
-  https://github.com/a36zz/qualityboard-ai/issues/new/choose
-- Or contact the repository Owner via the official GitHub profile linked to this repository (`@a36zz`).
+Contact the repository Owner, **Ahmed Alansari**, through his [official GitHub profile](https://github.com/a36zz).
 
 When submitting a commercial licensing inquiry, please include:
 

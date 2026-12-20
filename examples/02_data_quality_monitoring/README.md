@@ -9,6 +9,8 @@ This synthetic scenario verifies schema completeness, ID uniqueness, and domain 
 
 ## Run
 
+Use a trusted Owner terminal with the [host approval policy](../../docs/security.md#provision-the-verifier) configured.
+
 ```bash
 python3 examples/02_data_quality_monitoring/run_demo.py
 ```

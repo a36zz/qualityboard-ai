@@ -6,7 +6,7 @@ Install QualityBoard AI from the single canonical package in `skills/qualityboar
 
 ## 1. Prerequisites
 
-- Python **3.10+** (verified on Python 3.12 with standard library `sqlite3`; no external `pip` packages or paid third-party APIs required)
+- Python **3.10+** with standard library `sqlite3`. Linux CI covers Python 3.10–3.12. The core engine needs no third-party Python packages.
 - Write permissions to target `.agents/skills/` (Antigravity / Codex) or `.claude/skills/` (Claude Code)
 
 ---
@@ -59,5 +59,7 @@ python3 installers/install.py --platform all --scope project --target /path/to/w
 
 ## 4. Platform Hook Deployment Notes
 
-- **Google Antigravity & Anthropic Claude Code:** Passing `--install-hooks` safely merges a `PreToolUse` rule calling `scripts/pretool_guard.py` into `.agents/hooks.json` or `.claude/settings.json` without overwriting existing hooks.
+- **Google Antigravity & Anthropic Claude Code:** Passing `--install-hooks` safely merges a `PreToolUse` rule calling `scripts/pretool_guard.py` into `.agents/hooks.json` or `.claude/settings.json` while preserving unrelated hooks. Reinstalling replaces an older QualityBoard hook command. Keep the Python interpreter used for installation available to the host.
 - **OpenAI Codex:** The installer configures discovery. The host enforces sandbox and tool policy. See [Security Architecture](security.md) for Owner verification and isolation.
+
+See the [compatibility matrix](compatibility.md) for verified installer behavior, discovery, and live runtime coverage.
