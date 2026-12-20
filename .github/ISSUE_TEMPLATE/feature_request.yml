@@ -1,0 +1,26 @@
+name: Feature Request
+description: Propose a governance, quality metric, security, or cross-platform skill enhancement.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement
+      description: Describe the governance, quality management, or engineering problem you want to solve.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Explain how the feature aligns with the four-executive board architecture and PDCA loop.
+    validations:
+      required: true
+  - type: checkboxes
+    id: constraints
+    attributes:
+      label: Engineering Alignment Checklist
+      options:
+        - label: Compatible with zero external paid APIs / Python standard library core
+        - label: Preserves mandatory human Owner approval gates and English-only repository artifacts

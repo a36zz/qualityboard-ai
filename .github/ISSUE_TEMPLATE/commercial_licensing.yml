@@ -1,0 +1,37 @@
+name: Commercial Licensing Inquiry
+description: Request a separate written commercial license from Ahmed Alansari for QualityBoard AI.
+title: "[Commercial License Inquiry]: "
+labels: ["licensing"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        QualityBoard AI is Source-Available software licensed for free noncommercial use under the PolyForm Noncommercial License 1.0.0.
+        Commercial use, resale, product integration, paid services, white-label distribution, or marketplace distribution requires a separate written commercial license from Ahmed Alansari.
+        Do not post confidential credentials or proprietary secrets in a public issue.
+  - type: input
+    id: organization
+    attributes:
+      label: Organization / Entity Name
+      placeholder: "Company or legal entity name"
+    validations:
+      required: true
+  - type: dropdown
+    id: use_case
+    attributes:
+      label: Primary Commercial Use Case
+      options:
+        - Internal enterprise AI governance / quality automation
+        - Commercial product / SaaS integration
+        - Paid consulting / managed governance services
+        - Commercial resale / white-label / marketplace distribution
+        - Other commercial licensing request
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Scope, Scale, and Target Platforms
+      description: Describe expected deployment scale, target agent platforms (Antigravity, Codex, Claude Code), and preferred follow-up method.
+    validations:
+      required: true

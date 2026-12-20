@@ -1,0 +1,8 @@
+interface:
+  display_name: "QualityBoard AI"
+  short_description: "Four-executive AI governance board and PDCA quality loop"
+  brand_color: "#0F766E"
+  default_prompt: "Use $qualityboard-ai to convene the four-executive board (CEO, CQO, CTO, CRO), draft a gated strategic action plan, and run an evidence-verified PDCA quality loop."
+
+policy:
+  allow_implicit_invocation: true

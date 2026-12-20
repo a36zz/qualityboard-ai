@@ -1,0 +1,40 @@
+name: Bug Report
+description: Report a reproducible defect in QualityBoard AI scripts, skill specifications, installers, or documentation.
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting an issue. Please ensure your report is written in English and contains no private credentials or confidential data.
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Target Platform
+      options:
+        - Google Antigravity
+        - OpenAI Codex
+        - Anthropic Claude Code
+        - Standalone Python CLI
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version / Branch or Commit
+      placeholder: "v1.0.0 / commit hash"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: Description and Reproduction Steps
+      description: Provide exact commands, inputs, and observed vs. expected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment Details
+      description: OS, Python version, and agent runtime version (omit secrets or tokens).

@@ -1,0 +1,20 @@
+{
+  "project": "synthetic-payment-validation-service",
+  "note": "Synthetic non-sensitive engineering telemetry for QualityBoard AI demonstration.",
+  "iterations": {
+    "1": {
+      "tests_total": 50,
+      "tests_passed": 43,
+      "lint_violations": 6,
+      "high_complexity_functions": 3,
+      "line_coverage_pct": 78.5
+    },
+    "2": {
+      "tests_total": 54,
+      "tests_passed": 54,
+      "lint_violations": 0,
+      "high_complexity_functions": 0,
+      "line_coverage_pct": 92.0
+    }
+  }
+}

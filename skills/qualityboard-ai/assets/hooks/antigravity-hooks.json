@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 .agents/skills/qualityboard-ai/scripts/pretool_guard.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}
